@@ -276,6 +276,9 @@ struct HomeTab: View {
 
     private var sharedHomeViewModel: HomeViewModel {
         let currentLocale = locale
+        let authorized = isProfileAuthorized
+        let activeProfiles = profilesModel
+        let expectedProfileID = activeProfiles?.activeProfileID
         return HomeTabRuntime.resolveHomeViewModel(
             box: runtime.homeViewModel,
             scopeKey: runtime.scopeKey,
@@ -289,6 +292,13 @@ struct HomeTab: View {
             appliedWatchRecency: appliedWatchRecency,
             mediaItemActionHandler: mediaItemActionHandler,
             startupWorkGate: runtime.startupWorkGate,
+            canPublishTopShelf: {
+                guard authorized() else { return false }
+                if let activeProfiles {
+                    return activeProfiles.activeProfileID == expectedProfileID
+                }
+                return true
+            },
             locale: { currentLocale }
         )
     }

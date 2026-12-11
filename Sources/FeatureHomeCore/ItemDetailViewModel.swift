@@ -1653,9 +1653,11 @@ public final class ItemDetailViewModel {
 
     private func releaseDeferredExtrasIfReady() {
         guard extrasDeferred, let context = pendingExtrasContext else { return }
-        pendingExtrasContext = nil
         extrasDeferred = false
-        guard sourceGeneration == context.sourceGeneration else { return }
+        guard sourceGeneration == context.sourceGeneration else {
+            pendingExtrasContext = nil
+            return
+        }
         deferredExtrasTask?.cancel()
         deferredExtrasTask = Task(priority: .utility) { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
@@ -1665,6 +1667,9 @@ public final class ItemDetailViewModel {
                 provider: context.provider,
                 sourceGeneration: context.sourceGeneration
             )
+            if !Task.isCancelled, self.pendingExtrasContext?.sourceGeneration == context.sourceGeneration {
+                self.pendingExtrasContext = nil
+            }
         }
     }
 
@@ -1781,7 +1786,12 @@ public final class ItemDetailViewModel {
         crossServerDiscoveryTask?.cancel(); crossServerDiscoveryTask = nil
         alternateSourceEnrichmentTask?.cancel(); alternateSourceEnrichmentTask = nil
         serverRatingsTask?.cancel(); serverRatingsTask = nil
-        deferredExtrasTask?.cancel(); deferredExtrasTask = nil
+        if deferredExtrasTask != nil {
+            deferredExtrasTask?.cancel(); deferredExtrasTask = nil
+            if pendingExtrasContext != nil, case .loading = extrasState {
+                extrasDeferred = true
+            }
+        }
         seasonLoadingSuspended = true
         cancelSeasonLoads()
         seasonEpisodeRosters.reset()
@@ -1806,6 +1816,9 @@ public final class ItemDetailViewModel {
                let server = activeProvider as? any ServerRatingsProviding {
                 startServerRatings(for: item, server: server, generation: sourceGeneration)
             }
+        }
+        if extrasDeferred, deferredExtrasTask == nil, hasSettledActiveSeason() {
+            releaseDeferredExtrasIfReady()
         }
         guard !enrichmentComplete, enrichmentTask == nil,
               let item = enrichmentItem else { return }

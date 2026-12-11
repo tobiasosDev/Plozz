@@ -1361,6 +1361,13 @@ struct SeriesDetailView: View {
         selectedSeasonID.map { viewModel.seasonState(for: $0) }
     }
 
+    private var liveCurrentEpisodes: [MediaItem]? {
+        if let state = selectedSeasonState {
+            return state.loadState.authoritativeEpisodes
+        }
+        return seasons.isEmpty ? stampedLooseEpisodes : nil
+    }
+
     /// The selected season's unaired episodes, as non-playable rail entries.
     ///
     /// MEMOIZED, because this *builds `MediaItem` values* — and it was a plain
@@ -1553,12 +1560,16 @@ struct SeriesDetailView: View {
 
     private var playTarget: MediaItem? {
         if heroItem.kind == .episode { return viewModel.episodeWithEnrichedBadges(heroItem) }
+        // Require authoritative live episodes for automatic Play selection so a
+        // truncated cached snapshot (capped at 60 episodes) cannot omit an
+        // unwatched episode beyond the cap and replay the wrong target.
+        guard let liveEpisodes = liveCurrentEpisodes else { return nil }
         // The hero is the show — either nothing is watched or all of it is. Both
         // mean "start from the beginning", so offer the first episode rather than
         // `nextUp`, which returns the *finale* once everything is played.
-        let target = SeriesResume.isFinished(seasons: seasons, episodes: currentEpisodes)
-            ? currentEpisodes.first
-            : SeriesResume.nextUp(in: currentEpisodes)
+        let target = SeriesResume.isFinished(seasons: seasons, episodes: liveEpisodes)
+            ? liveEpisodes.first
+            : SeriesResume.nextUp(in: liveEpisodes)
         return target.map { viewModel.episodeWithEnrichedBadges($0) }
     }
 

@@ -84,6 +84,7 @@ public struct RootView: View {
     @State private var rootPresentation = RootPresentationCoordinator()
     @State private var startupNotesPrepared = false
     @State private var startupLogoIntroCompleted = false
+    @State private var startupHomePreloadTask: Task<Void, Never>?
     @State private var deferredStartupURL: URL?
     @State private var presentedSetupOffer: SyncPairingRendezvous?
     /// Home's view model, owned here because this is the highest view whose
@@ -1039,7 +1040,8 @@ public struct RootView: View {
             }
             ScreenshotSeed.applyIfRequested(to: appState)
             if !showsMarkerPreview {
-                HomeTabRuntime.preloadHomeIfAuthorized(
+                startupHomePreloadTask?.cancel()
+                startupHomePreloadTask = HomeTabRuntime.preloadHomeIfAuthorized(
                     appState: appState,
                     homeViewModelBox: homeViewModelBox
                 )
@@ -1051,9 +1053,16 @@ public struct RootView: View {
             reconcileCrashReporting()
         }
         .onChange(of: appState.isActiveProfileAuthorized) { _, authorized in
-            if authorized { appState.retryWatchOutboxIfAllowed() }
+            if authorized {
+                appState.retryWatchOutboxIfAllowed()
+            } else {
+                startupHomePreloadTask?.cancel()
+                startupHomePreloadTask = nil
+            }
         }
         .onChange(of: appState.profilesModel.activeProfileID) { _, _ in
+            startupHomePreloadTask?.cancel()
+            startupHomePreloadTask = nil
             appState.retryWatchOutboxIfAllowed()
         }
         .onReceive(NotificationCenter.default.publisher(for: MainThreadStallProbe.contextDidChange)) { _ in

@@ -65,6 +65,7 @@ struct HomeTabRuntime {
         appliedWatchRecency: @escaping @Sendable () async -> [String: AppliedResumeRecord],
         mediaItemActionHandler: (any MediaItemActionHandling)?,
         startupWorkGate: StartupBackgroundWorkGate,
+        canPublishTopShelf: @escaping @MainActor () -> Bool = { true },
         locale: @escaping @MainActor () -> Locale
     ) -> HomeViewModel {
         box.value(forKey: scopeKey) {
@@ -91,13 +92,14 @@ struct HomeTabRuntime {
                 mediaItemActionHandler: mediaItemActionHandler,
                 contentPublisher: { continueWatching, latest in
                     await startupWorkGate.waitUntilReleased()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, await MainActor.run(body: { canPublishTopShelf() }) else { return }
                     let resolvedLocale = await MainActor.run { locale() }
                     let policy = ArtworkPresentationPolicy(
                         area: .topShelf,
                         settings: ArtworkSettingsStore(namespace: profileNamespace).load(),
                         providers: MetadataProviderSettingsStore().load()
                     )
+                    guard !Task.isCancelled, await MainActor.run(body: { canPublishTopShelf() }) else { return }
                     await TopShelfPublisher.publish(
                         continueWatching: continueWatching,
                         latest: latest,
@@ -171,6 +173,15 @@ struct HomeTabRuntime {
             },
             mediaItemActionHandler: appState.mediaItemActionHandler,
             startupWorkGate: appState.startupBackgroundWorkGate,
+            canPublishTopShelf: { [weak appState] in
+                guard let appState, appState.isActiveProfileAuthorized else { return false }
+                let currentScopeKey = HomeRuntimeScope.homeScopeKey(
+                    profileID: appState.profilesModel.activeProfileID,
+                    accounts: appState.accountsProviders.homeAccounts.map(\.account),
+                    plexIdentityGeneration: appState.plexHomeUsers.plexIdentityGeneration
+                )
+                return currentScopeKey == scopeKey
+            },
             locale: { languageModel.locale ?? .autoupdatingCurrent }
         )
         let initialVisibility = visibilityModel.visibility

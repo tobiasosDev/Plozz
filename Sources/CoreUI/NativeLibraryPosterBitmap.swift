@@ -779,26 +779,28 @@ enum NativePosterArtworkBitmap {
         let width = cgImage.width
         let height = cgImage.height
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        guard let ctx = CGContext(
-            data: &pixels, width: width, height: height,
-            bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-        var minX = width, minY = height, maxX = -1, maxY = -1
-        for y in 0..<height {
-            let row = y * width * 4
-            for x in 0..<width where pixels[row + x * 4 + 3] > 8 {
-                minX = min(minX, x)
-                maxX = max(maxX, x)
-                minY = min(minY, y)
-                maxY = max(maxY, y)
+        let bounds: CGRect? = pixels.withUnsafeMutableBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress,
+                  let ctx = CGContext(
+                      data: baseAddress, width: width, height: height,
+                      bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return nil }
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            var minX = width, minY = height, maxX = -1, maxY = -1
+            for y in 0..<height {
+                let row = y * width * 4
+                for x in 0..<width where rawBuffer[row + x * 4 + 3] > 8 {
+                    minX = min(minX, x)
+                    maxX = max(maxX, x)
+                    minY = min(minY, y)
+                    maxY = max(maxY, y)
+                }
             }
+            guard maxX >= minX, maxY >= minY else { return nil }
+            return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
         }
-        guard maxX >= minX, maxY >= minY,
-              let cropped = cgImage.cropping(to: CGRect(
-                  x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1
-              )) else { return nil }
+        guard let bounds, let cropped = cgImage.cropping(to: bounds) else { return nil }
         return UIImage(cgImage: cropped, scale: rasterScale, orientation: .up)
     }
 

@@ -601,7 +601,7 @@ struct NativePosterPresentationKey: Equatable {
 /// Hashing is constant: equal tokens hash equally, and the coordinator only
 /// ever compares the last token with the next one.
 struct NativePosterOverlayContentToken: Hashable {
-    static let empty = NativePosterOverlayContentToken(EmptyToken())
+    @MainActor static let empty = NativePosterOverlayContentToken(EmptyToken())
     private struct EmptyToken: Equatable {}
 
     private let value: Any
