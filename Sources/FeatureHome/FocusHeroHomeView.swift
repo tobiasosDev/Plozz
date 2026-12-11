@@ -1924,7 +1924,9 @@ private struct FocusHeroMotionSurface<Content: View>: UIViewControllerRepresenta
         private let solid = CALayer()
         private let columnContainer = UIView()
         /// Legacy hardware replaces the viewport's `layer.mask` (an offscreen
-        /// pass over every row, every frame) with this rectangular clip.
+        /// pass over every row, every frame) with this rectangular clip. A fade
+        /// painted in the page color would show over the hero artwork at rest;
+        /// the hard edge shows only while a row travels through it.
         private let clipWindow: FocusHeroClipWindow?
 
         init(

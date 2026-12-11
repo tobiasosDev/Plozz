@@ -31,6 +31,57 @@ final class HardwareTierCaptureTests: XCTestCase {
         }
     }
 
+    /// Scrolls the upper Showcase rows across the viewport's top edge (the
+    /// legacy clip vs. the standard mask fade), then walks back up and checks
+    /// that focus lands on the same first-row card on both tiers.
+    func testShowcaseRowsScrollPastTheTopEdgeAndReturnFocusUpOnBothTiers() throws {
+        try requireCapture()
+        for tier in Self.tiers {
+            // Continue Watching plus eight library rows, so rows can leave through the top.
+            let app = launch(tier: tier, arguments: [
+                "--production-home-fixture", "--pinned-home", "--cached-home-hero",
+                "--hero-showcase-home", "--distinct-home-artwork",
+                "--progressive-library-rows", "--populated-home-return"
+            ])
+            defer { app.terminate() }
+            XCTAssertTrue(app.staticTexts["Production Home ready"].waitForExistence(timeout: 30))
+            settle()
+            XCUIRemote.shared.press(.down)
+            waitForStableCard(in: app, tier: tier)
+            let topCard = focusedCard(in: app)
+            let topLabel = topCard.label
+            let topMinY = topCard.frame.minY
+
+            // Two rows down: the rows above travel up through the top edge.
+            var labels = [topLabel]
+            for step in 1...2 {
+                XCUIRemote.shared.press(.down)
+                // In flight, while a row crosses the edge (timing-dependent, review only).
+                if step == 2 { capture(app, name: "home-showcase-scrolling-gradient-\(tier)") }
+                waitForStableCard(in: app, tier: tier)
+                let label = focusedCard(in: app).label
+                XCTAssertFalse(labels.contains(label), "[\(tier)] Down must enter a new row (step \(step)).")
+                labels.append(label)
+            }
+            settle()
+            capture(app, name: "home-showcase-scrolled-gradient-\(tier)")
+
+            // Back up through the edge, one row at a time, to the first row.
+            for expected in labels.dropLast().reversed() {
+                XCUIRemote.shared.press(.up)
+                waitForStableCard(in: app, tier: tier)
+                let card = focusedCard(in: app)
+                XCTAssertEqual(card.label, expected, "[\(tier)] Up must return to the row above.")
+                XCTAssertTrue(card.isHittable, "[\(tier)] The card focused by Up must be on screen.")
+            }
+            let returned = focusedCard(in: app)
+            XCTAssertEqual(returned.frame.minY, topMinY, accuracy: 1,
+                           "[\(tier)] The first row must settle back where it started.")
+            settle()
+            capture(app, name: "home-showcase-returned-gradient-\(tier)")
+        }
+    }
+
     func testCaptureSeriesAndSeasonDetailOnBothTiers() throws {
         try requireCapture()
         for tier in Self.tiers {
@@ -60,6 +111,35 @@ final class HardwareTierCaptureTests: XCTestCase {
         app.launchArguments = arguments + ["-PlozzHardwareTier", tier]
         app.launch()
         return app
+    }
+
+    private func focusedCard(in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(
+            NSPredicate(format: "hasFocus == true AND label BEGINSWITH %@", "Fixture movie")
+        ).firstMatch
+    }
+
+    private func waitForStableCard(in app: XCUIApplication, tier: String) {
+        var previousLabel = ""
+        var previousFrame = CGRect.zero
+        var unchangedSince = Date()
+        let settled = NSPredicate { [self] _, _ in
+            let card = focusedCard(in: app)
+            guard card.exists else { return false }
+            let frame = card.frame
+            guard card.label == previousLabel,
+                  abs(frame.minX - previousFrame.minX) < 0.5,
+                  abs(frame.minY - previousFrame.minY) < 0.5 else {
+                previousLabel = card.label
+                previousFrame = frame
+                unchangedSince = Date()
+                return false
+            }
+            return Date().timeIntervalSince(unchangedSince) >= 0.3
+        }
+        XCTAssertEqual(XCTWaiter.wait(
+            for: [XCTNSPredicateExpectation(predicate: settled, object: nil)], timeout: 8
+        ), .completed, "[\(tier)] A Showcase card must hold focus once scrolling settles.")
     }
 
     private func settle() {
