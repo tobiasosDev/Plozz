@@ -1543,13 +1543,12 @@ public final class AppState {
         // Self-heal any stale server names (older accounts stored the placeholder
         // provider name instead of the server's real name). Deferred until Home's
         // initial live rows settle (or the fallback timer fires).
-        let serverNamesTask = Task(priority: .utility) { @MainActor [weak self] in
+        deferredBootstrapTasks.append(Task(priority: .utility) { @MainActor [weak self] in
             guard let self else { return }
             await self.startupBackgroundWorkGate.waitUntilReleased()
             guard !Task.isCancelled else { return }
             self.accountsProviders.refreshServerNames()
-        }
-        deferredBootstrapTasks.append(serverNamesTask)
+        })
         PlozzLog.boot("bootstrap accountsProviders.accounts=\(accountsProviders.accounts.count) activeIDs=\(accountsProviders.activeAccountIDs.count)")
         // Only a trusted automatic sign-in skips the normal profile/PIN gates.
         // A remembered selection alone sets the picker's focus, not permission.
@@ -1572,14 +1571,13 @@ public final class AppState {
         // shared household slot, then a deferred reachability probe after Home's
         // initial live rows settle (or the fallback timer expires).
         let seerNamespaces: [String?] = [nil] + profilesModel.profiles.map { $0.id }
-        let seerTask = Task(priority: .utility) { @MainActor [weak self, seerService] in
+        deferredBootstrapTasks.append(Task(priority: .utility) { @MainActor [weak self, seerService] in
             await seerService.migrateLegacyConnectionIfNeeded(namespaces: seerNamespaces)
             guard let self else { return }
             await self.startupBackgroundWorkGate.waitUntilReleased()
             guard !Task.isCancelled else { return }
             await seerService.refreshStatus()
-        }
-        deferredBootstrapTasks.append(seerTask)
+        })
 
         // Bring up CloudKit config auto-sync (no-op unless the Sync & Setup flag is
         // on) and start observing local config changes to publish them.

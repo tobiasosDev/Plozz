@@ -25,8 +25,7 @@ public enum HardwarePerformanceTier: String, Sendable, Equatable, CaseIterable {
         modelIdentifier: String = DiagnosticsReport.machineIdentifier,
         override: HardwarePerformanceTier? = HardwarePerformanceTier.launchOverride
     ) -> HardwarePerformanceTier {
-        if let override { return override }
-        return legacyModels.contains(modelIdentifier) ? .legacy : .standard
+        override ?? (legacyModels.contains(modelIdentifier) ? .legacy : .standard)
     }
 
     public var isLegacy: Bool { self == .legacy }
@@ -43,11 +42,7 @@ public enum HardwarePerformanceTier: String, Sendable, Equatable, CaseIterable {
                 if let parsed = parseTier(value) { return parsed }
             }
         }
-        if let envValue = environment["PLOZZ_HARDWARE_TIER"],
-           let parsed = parseTier(envValue) {
-            return parsed
-        }
-        return nil
+        return environment["PLOZZ_HARDWARE_TIER"].flatMap(parseTier)
     }
 
     private static func parseTier(_ raw: String) -> HardwarePerformanceTier? {

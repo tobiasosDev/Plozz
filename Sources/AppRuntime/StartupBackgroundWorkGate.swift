@@ -15,8 +15,7 @@ public final class StartupBackgroundWorkGate {
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private nonisolated(unsafe) var fallbackTask: Task<Void, Never>?
 
-    /// A pre-released gate for previews, tests, and non-launch contexts that
-    /// should not defer work.
+    /// A released gate for previews, tests, and contexts that must not defer work.
     public nonisolated static var immediatelyReleased: StartupBackgroundWorkGate {
         StartupBackgroundWorkGate(initiallyReleased: true)
     }
@@ -33,18 +32,13 @@ public final class StartupBackgroundWorkGate {
         fallbackTask?.cancel()
     }
 
-    /// Arms the bounded fallback timer once (idempotent). Ensures deferred
-    /// background work still runs if Home never settles (empty, offline, or
-    /// gated behind profile selection/onboarding).
+    /// Arms the bounded fallback timer once, so deferred work still runs when
+    /// Home never settles.
     public func armFallbackTimerIfNeeded() {
         guard !isReleased, fallbackTask == nil else { return }
         let delay = fallbackDelay
         fallbackTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: delay)
-            } catch {
-                return
-            }
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
             self?.release()
         }

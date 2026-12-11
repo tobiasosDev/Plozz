@@ -71,8 +71,7 @@ enum HomeRuntimeScope {
 
 /// Top-level view that renders one screen per `SessionState`.
 public struct RootView: View {
-    private static let resolvedHardwareTier: HardwarePerformanceTier =
-        HardwarePerformanceTier.resolve()
+    private static let hardwareTier = HardwarePerformanceTier.resolve()
 
     @State private var appState: AppState
     @State private var providerSetupRouter = ManagedProviderSetupRouter()
@@ -953,7 +952,7 @@ public struct RootView: View {
                 systemReduceTransparency: systemReduceTransparency
             )
         )
-        .environment(\.plozzHardwareTier, Self.resolvedHardwareTier)
+        .environment(\.plozzHardwareTier, Self.hardwareTier)
         // So a hairline tuned against an SDR backdrop can compensate for SDR
         // white being mapped brighter once the panel switches to HDR.
         .environment(\.plozzHDRDisplayActive, glassPerformance.budget.contentIsHDR)
@@ -1025,7 +1024,7 @@ public struct RootView: View {
                     appState.profileSettings.transparencyModel.preference.reducesTransparency(
                         systemReduceTransparency: systemReduceTransparency
                     ))
-                .environment(\.plozzHardwareTier, Self.resolvedHardwareTier)
+                .environment(\.plozzHardwareTier, Self.hardwareTier)
                 .environment(appState.profilesModel)
         }
         .task {
@@ -1040,7 +1039,7 @@ public struct RootView: View {
             }
             ScreenshotSeed.applyIfRequested(to: appState)
             if !showsMarkerPreview {
-                _ = HomeTabRuntime.preloadHomeIfAuthorized(
+                HomeTabRuntime.preloadHomeIfAuthorized(
                     appState: appState,
                     homeViewModelBox: homeViewModelBox
                 )
@@ -1165,7 +1164,7 @@ public struct RootView: View {
             appState.profileSettings.transparencyModel.preference.reducesTransparency(
                 systemReduceTransparency: systemReduceTransparency
             ))
-        .environment(\.plozzHardwareTier, Self.resolvedHardwareTier)
+        .environment(\.plozzHardwareTier, Self.hardwareTier)
         .environment(appState.profilesModel)
     }
     #endif

@@ -140,39 +140,32 @@ public final class HomeLibraryVisibilityModel {
             serverRequest = request
         }
         let requestID = serverRequestID
-        if refreshCachedInBackground, let cachedMatch {
-            Task(priority: .utility) { @MainActor [weak self] in
-                let results = await request.value
-                guard let self, !Task.isCancelled else { return }
-                let changed = self.finishServerDefaultsRequest(
-                    results: results,
-                    representatives: representatives,
-                    scope: scope,
-                    requestScope: requestScope,
-                    requestID: requestID,
-                    now: now,
-                    previousResolved: cachedMatch
-                )
-                if changed {
-                    onBackgroundUpdate?()
-                }
-            }
+        let finish = { @MainActor [weak self] (results: [String: Result<ServerHomeLayout?, AppError>]) -> Bool in
+            self?.finishServerDefaultsRequest(
+                results: results,
+                representatives: representatives,
+                scope: scope,
+                requestScope: requestScope,
+                requestID: requestID,
+                now: now,
+                previousResolved: cachedMatch
+            ) ?? false
+        }
+        guard refreshCachedInBackground, cachedMatch != nil else {
+            let results = await request.value
+            guard !Task.isCancelled else { return }
+            _ = finish(results)
             return
         }
-        let results = await request.value
-        guard !Task.isCancelled else { return }
-        _ = finishServerDefaultsRequest(
-            results: results,
-            representatives: representatives,
-            scope: scope,
-            requestScope: requestScope,
-            requestID: requestID,
-            now: now,
-            previousResolved: cachedMatch
-        )
+        Task(priority: .utility) { @MainActor in
+            let results = await request.value
+            guard !Task.isCancelled, finish(results) else { return }
+            onBackgroundUpdate?()
+        }
     }
 
-    @discardableResult
+    /// Applies a finished server layout request; returns whether the resolved
+    /// defaults changed from `previousResolved`.
     private func finishServerDefaultsRequest(
         results: [String: Result<ServerHomeLayout?, AppError>],
         representatives: [ResolvedAccount],

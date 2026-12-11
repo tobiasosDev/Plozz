@@ -146,12 +146,7 @@ public struct MediaArtworkChromeScrim: View, Equatable {
     /// the darkening start where it is too slight to notice, which is the only
     /// way it can start without announcing itself.
     var stops: [Gradient.Stop] {
-        Self.gradientStops(
-            top: hasTopChrome,
-            bottom: hasBottomChrome,
-            bottomStart: bottomStart,
-            bottomDepth: bottomDepth
-        )
+        Self.gradientStops(top: hasTopChrome, bottom: hasBottomChrome, bottomStart: bottomStart, bottomDepth: bottomDepth)
     }
 
     nonisolated static func gradientStops(
@@ -160,9 +155,7 @@ public struct MediaArtworkChromeScrim: View, Equatable {
         bottomStart: CGFloat = 0.52,
         bottomDepth: CGFloat = 0.78
     ) -> [Gradient.Stop] {
-        let clampedStart = min(0.95, max(0.2, bottomStart))
-        let clampedDepth = min(1, max(0, bottomDepth))
-        let quiet = min(0.34, clampedStart)
+        let quiet = min(0.34, bottomStart)
         var stops: [Gradient.Stop] = []
         if hasTopChrome {
             stops += ArtworkGradientRamp.fadingStops(peak: 0.5, from: 0, to: quiet)
@@ -170,9 +163,9 @@ public struct MediaArtworkChromeScrim: View, Equatable {
             stops.append(.init(color: .clear, location: 0))
             stops.append(.init(color: .clear, location: quiet))
         }
-        stops.append(.init(color: .clear, location: clampedStart))
+        stops.append(.init(color: .clear, location: bottomStart))
         if hasBottomChrome {
-            stops += ArtworkGradientRamp.stops(peak: clampedDepth, from: clampedStart, to: 1)
+            stops += ArtworkGradientRamp.stops(peak: bottomDepth, from: bottomStart, to: 1)
         } else {
             stops.append(.init(color: .clear, location: 1))
         }

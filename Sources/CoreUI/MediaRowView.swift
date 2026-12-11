@@ -1707,7 +1707,7 @@ final class MediaRowActivity {
     }
 }
 
-fileprivate final class ArtworkPrefetchTasks {
+private final class ArtworkPrefetchTasks {
     private var tasks: [Task<Void, Never>] = []
 
     func track(_ task: Task<Void, Never>) {

@@ -80,11 +80,8 @@ struct HomeTabRuntime {
                         accounts: accounts,
                         refreshCachedInBackground: true,
                         onBackgroundUpdate: { [weak box] in
-                            if let existing = box?.existingValue(forKey: scopeKey) {
-                                Task { @MainActor in
-                                    await existing.load(showLoadingState: false)
-                                }
-                            }
+                            guard let existing = box?.existingValue(forKey: scopeKey) else { return }
+                            Task { await existing.load(showLoadingState: false) }
                         }
                     )
                 },
@@ -132,9 +129,7 @@ struct HomeTabRuntime {
                         }
                     )
                 },
-                onInitialLiveLoadSettled: {
-                    startupWorkGate.release()
-                }
+                onInitialLiveLoadSettled: { startupWorkGate.release() }
             )
         }
     }
@@ -151,10 +146,9 @@ struct HomeTabRuntime {
     ) -> Task<Void, Never>? {
         guard appState.isActiveProfileAuthorized else { return nil }
         let accounts = appState.accountsProviders.homeAccounts
-        let profileID = appState.profilesModel.activeProfileID
         let namespace = appState.profilesModel.activeNamespace
         let scopeKey = HomeRuntimeScope.homeScopeKey(
-            profileID: profileID,
+            profileID: appState.profilesModel.activeProfileID,
             accounts: accounts.map(\.account),
             plexIdentityGeneration: appState.plexHomeUsers.plexIdentityGeneration
         )
@@ -180,9 +174,7 @@ struct HomeTabRuntime {
             locale: { languageModel.locale ?? .autoupdatingCurrent }
         )
         let initialVisibility = visibilityModel.visibility
-        return Task { @MainActor in
-            await viewModel.loadIfNeeded(for: initialVisibility)
-        }
+        return Task { await viewModel.loadIfNeeded(for: initialVisibility) }
     }
 }
 
