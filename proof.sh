@@ -10,7 +10,10 @@ CLONED_PACKAGES="${PLOZZ_CLONED_SOURCE_PACKAGES:-$DERIVED_DATA/SourcePackages}"
 SCHEME_DIR=".swiftpm/xcode/xcshareddata/xcschemes"
 SCHEME_NAME="Plozz-Proof"
 SCHEME_PATH="$SCHEME_DIR/$SCHEME_NAME.xcscheme"
-LOG_DIR="$(mktemp -d)"
+# Set PLOZZ_PROOF_LOG_DIR to keep the build/test logs for a failing point.
+LOG_DIR="${PLOZZ_PROOF_LOG_DIR:-$(mktemp -d)}"
+KEEP_LOGS="${PLOZZ_PROOF_LOG_DIR:+1}"
+mkdir -p "$LOG_DIR"
 MOVED_PROJECT=0
 
 cleanup() {
@@ -18,7 +21,9 @@ cleanup() {
   if [[ "$MOVED_PROJECT" == "1" && -d "Plozz.xcodeproj.proof-bak" ]]; then
     mv "Plozz.xcodeproj.proof-bak" "Plozz.xcodeproj"
   fi
-  rm -rf "$LOG_DIR"
+  if [[ "$KEEP_LOGS" != "1" ]]; then
+    rm -rf "$LOG_DIR"
+  fi
 }
 trap cleanup EXIT
 
@@ -129,5 +134,18 @@ run_point "point-3-hardware-tier-and-off-main-poster-indicators" \
   "CoreUITests/PerformanceContractTests/testCoordinatorReconfigurationGatesSkipUnchangedKeysAndDetectChanges" \
   "CoreUITests/PerformanceContractTests/testRenderIndicatorExecutesOffMainAndSharesCacheWithIndicatorImage" \
   "CoreUITests/PerformanceContractTests/testCoreGraphicsIndicatorMatchesImageRendererGeometryAndColors" || FAILURES=$((FAILURES + 1))
+
+run_point "point-4-smooth-home-and-showcase-navigation" \
+  "CoreUITests/UIPerformanceRegressionTests/testUnchangedPosterUpdateKeepsHostedOverlayAndItsRasterization" \
+  "CoreUITests/UIPerformanceRegressionTests/testPosterOverlayIsReHostedWhenItsContentTokenChanges" \
+  "CoreUITests/UIPerformanceRegressionTests/testPosterOverlayWithoutContentTokenKeepsReHostingOnEveryUpdate" \
+  "CoreUITests/UIPerformanceRegressionTests/testOverlayContentTokenComparesWrappedValuesAcrossTypes" \
+  "CoreUITests/UIPerformanceRegressionTests/testRasterizationWritesOnlyRealChanges" \
+  "CoreUITests/UIPerformanceRegressionTests/testAmbientMeshSnapsPaletteChangesOnlyOnLegacyHardware" \
+  "FeatureHomeTests/LegacyCompositingUITests" || FAILURES=$((FAILURES + 1))
+
+run_point "point-5-instant-series-and-season-detail" \
+  "FeatureHomeTests/SeriesDetailPresentationUITests" \
+  "CoreUITests/UIPerformanceRegressionTests/testOnlyTheSelectedSeasonChipMountsAGlassBacking" || FAILURES=$((FAILURES + 1))
 
 exit "$FAILURES"

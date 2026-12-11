@@ -885,6 +885,19 @@ public final class TVDetailEntranceSession {
         self.allowsEarlyNavigation = allowsEarlyNavigation
     }
 
+    /// The session a detail page opens with on `hardwareTier`. Legacy Apple TV
+    /// hardware keeps every visual stage but plays the snappier
+    /// ``DetailEntranceTiming/legacy`` copy and unlocks navigation at
+    /// `.controls`, so seasons and episodes are reachable while the rest of the
+    /// entrance finishes instead of after a >1 s lock.
+    public static func make(usesZoom: Bool, hardwareTier: HardwarePerformanceTier) -> TVDetailEntranceSession {
+        TVDetailEntranceSession(
+            timing: hardwareTier.isLegacy ? .legacy : DetailEntranceTiming(),
+            usesZoom: usesZoom,
+            allowsEarlyNavigation: hardwareTier.isLegacy
+        )
+    }
+
     /// Releases the navigation lock without skipping or cancelling the visual
     /// entrance stage sequence. Idempotent.
     public func releaseNavigation() {
@@ -1440,17 +1453,18 @@ private struct TVDetailPageTransition: ViewModifier {
     let waitsForBackdrop: Bool
     let revealsEpisodesLast: Bool
     @Environment(\.detailZoomEnabled) private var zoomEnabled
+    @Environment(\.plozzHardwareTier) private var hardwareTier
 
     func body(content: Content) -> some View {
         if zoomEnabled {
             content.modifier(TVDetailPageEntrance(
                 isEnabled: isEnabled, waitsForBackdrop: waitsForBackdrop,
-                revealsEpisodesLast: revealsEpisodesLast, usesZoom: true
+                revealsEpisodesLast: revealsEpisodesLast, usesZoom: true, hardwareTier: hardwareTier
             ))
         } else {
             content.modifier(TVDetailPageEntrance(
                 isEnabled: isEnabled, waitsForBackdrop: false,
-                revealsEpisodesLast: revealsEpisodesLast, usesZoom: false
+                revealsEpisodesLast: revealsEpisodesLast, usesZoom: false, hardwareTier: hardwareTier
             ))
         }
     }
@@ -1466,11 +1480,14 @@ private struct TVDetailPageEntrance: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
-    init(isEnabled: Bool, waitsForBackdrop: Bool, revealsEpisodesLast: Bool, usesZoom: Bool) {
+    init(
+        isEnabled: Bool, waitsForBackdrop: Bool, revealsEpisodesLast: Bool, usesZoom: Bool,
+        hardwareTier: HardwarePerformanceTier = .standard
+    ) {
         self.isEnabled = isEnabled
         self.waitsForBackdrop = waitsForBackdrop
         self.revealsEpisodesLast = revealsEpisodesLast
-        _session = State(initialValue: TVDetailEntranceSession(usesZoom: usesZoom))
+        _session = State(initialValue: TVDetailEntranceSession.make(usesZoom: usesZoom, hardwareTier: hardwareTier))
     }
 
     @ViewBuilder

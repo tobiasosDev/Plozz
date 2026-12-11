@@ -386,6 +386,7 @@ public struct PosterCardView: View {
                         scrim: showsResumeChip ? resumeChipOverlay.artworkScrim
                             : nativePlaybackIndicators.withoutStatus.artworkScrim
                     ),
+                    overlayContentToken: nativeOverlayContentToken,
                     focus: $isFocused,
                     source: detailTransitionSource,
                     action: selectCard
@@ -408,6 +409,59 @@ public struct PosterCardView: View {
     }
 
     private var nativeArtworkReady: Bool { !usesLogoArtwork || textlessAnswerReady }
+
+    /// Everything ``nativePosterOverlay(hasArtwork:)`` draws from beyond the
+    /// environment values ``NativePosterOverlayKey`` already compares. Focus is
+    /// deliberately absent: the overlay reads it live through
+    /// ``PosterFocusReader``, so a focus move never needs to re-host it.
+    private struct NativeOverlayInputs: Equatable {
+        let item: MediaItem
+        let style: Style
+        let artworkPolicy: CardArtworkPolicy
+        let presentationPolicy: ArtworkPresentationPolicy
+        let spoilerSettings: SpoilerSettings
+        let showsSeriesArtwork: Bool
+        let statusCueText: LocalizedStringResource?
+        let showsResumeChip: Bool
+        let downloadState: MediaDownloadBadgeState?
+        let showsActionsMenu: Bool
+        let isPendingRemoval: Bool
+        let usesLogoArtwork: Bool
+        let suppressesSeriesLogo: Bool
+        let seriesArtworkReferences: [ArtworkReference]
+        let captionsHidden: Bool
+        let playbackHeight: CGFloat
+        let showsUnwatchedEpisodeCount: Bool
+        let playbackDetails: ContinueWatchingPlaybackDetails
+        let landscapeTitleLogo: LandscapeTitleLogo
+        let sourceIdentity: String?
+    }
+
+    private var nativeOverlayContentToken: NativePosterOverlayContentToken {
+        NativePosterOverlayContentToken(NativeOverlayInputs(
+            item: item,
+            style: style,
+            artworkPolicy: artworkPolicy,
+            presentationPolicy: inheritedArtworkPolicy,
+            spoilerSettings: spoilerSettings,
+            showsSeriesArtwork: showsSeriesArtwork,
+            statusCueText: statusCueText,
+            showsResumeChip: showsResumeChip,
+            downloadState: downloadState,
+            showsActionsMenu: showsActionsMenu,
+            isPendingRemoval: isPendingRemoval,
+            usesLogoArtwork: usesLogoArtwork,
+            suppressesSeriesLogo: usesLogoArtwork && suppressesSeriesLogo,
+            seriesArtworkReferences: usesLogoArtwork ? seriesArtworkReferences : [],
+            captionsHidden: captionsHidden,
+            playbackHeight: artworkOnlyPlaybackHeight,
+            showsUnwatchedEpisodeCount: showsUnwatchedEpisodeCount,
+            playbackDetails: playbackDetails,
+            landscapeTitleLogo: landscapeTitleLogo,
+            sourceIdentity: showsSeriesArtwork
+                ? mediaSourceIdentities.identity(for: item).map { String(describing: $0) } : nil
+        ))
+    }
 
     private func nativePosterOverlay(hasArtwork: Bool) -> some View {
         PosterFocusReader(focus: $isFocused) { focused in

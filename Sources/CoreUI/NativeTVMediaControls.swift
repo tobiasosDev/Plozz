@@ -594,6 +594,28 @@ struct NativePosterPresentationKey: Equatable {
     }
 }
 
+/// Caller-supplied value identity of a native poster's SwiftUI overlay.
+///
+/// Wraps any `Equatable` snapshot of the inputs the overlay draws from, so
+/// callers can describe overlays built from types that are not `Hashable`.
+/// Hashing is constant: equal tokens hash equally, and the coordinator only
+/// ever compares the last token with the next one.
+struct NativePosterOverlayContentToken: Hashable {
+    static let empty = NativePosterOverlayContentToken(EmptyToken())
+    private struct EmptyToken: Equatable {}
+
+    private let value: Any
+    private let matches: (Any) -> Bool
+
+    init<Value: Equatable>(_ value: Value) {
+        self.value = value
+        self.matches = { ($0 as? Value) == value }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.matches(rhs.value) }
+    func hash(into hasher: inout Hasher) {}
+}
+
 /// Equatable key over all overlay-affecting inputs of ``NativeTVPoster`` so
 /// `Coordinator.needsOverlayReconfiguration(_:)` can skip redundant
 /// `UIHostingConfiguration` reassignments when overlay inputs are unchanged.
@@ -687,6 +709,11 @@ struct NativeTVPoster<Overlay: View>: UIViewRepresentable {
     var clipsOverlayToArtwork = true
     var indicators: NativePosterIndicators? = nil
     var artworkBackground: NativePosterArtworkBackground = .init()
+    /// Value identity of everything `overlay` draws that the environment-derived
+    /// ``NativePosterOverlayKey`` cannot see. With a token (or an `EmptyView`
+    /// overlay) an unchanged update keeps the hosted overlay and its
+    /// rasterized layer; without one the overlay is re-hosted on every update.
+    var overlayContentToken: NativePosterOverlayContentToken? = nil
     let focus: PlozzCardFocus.Binding
     var source: DetailTransitionSourceReference? = nil
     let action: () -> Void
@@ -964,12 +991,15 @@ struct NativeTVPoster<Overlay: View>: UIViewRepresentable {
         view.defaultAccessibilityElement = view.isAccessibilityElement
         view.contentSize = size
         configureArtwork(view, context: context)
+        _ = context.coordinator.needsArtworkReconfiguration(artworkKey(in: context))
         view.hostedOverlay = overlayConfiguration(in: context).makeContentView()
+        _ = context.coordinator.needsOverlayReconfiguration(overlayKey(in: context))
         if let overlay = view.hostedOverlay {
             // Edge backgrounds stay baked; the separately aligned indicator
             // foreground and async logos use UIKit's live overlay surface.
-            overlay.layer.shouldRasterize = rasterizesOverlay
-            overlay.layer.rasterizationScale = context.environment.displayScale
+            Self.applyRasterization(
+                to: overlay.layer, rasterizes: rasterizesOverlay, scale: context.environment.displayScale
+            )
             let container = view.overlayView
             container.addSubview(overlay)
             overlay.translatesAutoresizingMaskIntoConstraints = false
@@ -1014,6 +1044,50 @@ struct NativeTVPoster<Overlay: View>: UIViewRepresentable {
         preservesArtworkTransparency || NativePosterFocusShape.masksToContents(aspectRatio)
     }
 
+    func overlayKey(in context: Context) -> NativePosterOverlayKey {
+        let token: AnyHashable
+        if Overlay.self == EmptyView.self {
+            token = AnyHashable(NativePosterOverlayContentToken.empty)
+        } else if let overlayContentToken {
+            token = AnyHashable(overlayContentToken)
+        } else {
+            // Opaque overlay content: always re-host, as before.
+            token = AnyHashable(UUID())
+        }
+        return NativePosterOverlayKey(
+            clipsOverlayToArtwork: clipsOverlayToArtwork,
+            rasterizesOverlay: rasterizesOverlay,
+            image: image,
+            artworkIdentity: artworkIdentity,
+            title: title,
+            subtitle: subtitle,
+            indicators: indicators,
+            artworkBackground: artworkBackground,
+            environment: context.environment,
+            contentToken: token
+        )
+    }
+
+    func artworkKey(in context: Context) -> NativePosterPresentationKey {
+        NativePosterPresentationKey(
+            artworkIdentity: artworkIdentity,
+            image: image,
+            preservesArtworkTransparency: preservesArtworkTransparency,
+            treatment: treatment,
+            aspectRatio: aspectRatio,
+            indicators: indicators,
+            artworkBackground: artworkBackground,
+            environment: context.environment
+        )
+    }
+
+    /// Writes only real changes, so an update never invalidates the cached
+    /// rasterization of an unchanged overlay.
+    static func applyRasterization(to layer: CALayer, rasterizes: Bool, scale: CGFloat) {
+        if layer.shouldRasterize != rasterizes { layer.shouldRasterize = rasterizes }
+        if layer.rasterizationScale != scale { layer.rasterizationScale = scale }
+    }
+
     private func updatePoster(_ container: Container, context: Context) {
         let view = container.poster
         if view.artworkView.masksFocusEffectToContents != masksFocusEffectToContents {
@@ -1028,11 +1102,21 @@ struct NativeTVPoster<Overlay: View>: UIViewRepresentable {
         view.accessibilityLabel = resolvedTitle
         view.accessibilityValue = subtitle
         view.accessibilityTraits.insert(.button)
-        view.hostedOverlay?.configuration = overlayConfiguration(in: context)
-        view.hostedOverlay?.layer.shouldRasterize = rasterizesOverlay
-        view.hostedOverlay?.layer.rasterizationScale = context.environment.displayScale
+        if let hostedOverlay = view.hostedOverlay {
+            // Re-hosting an unchanged overlay re-renders it and throws away its
+            // rasterized bitmap; parent re-evaluations (row updates, focus
+            // moving between siblings) reach here with identical inputs.
+            if context.coordinator.needsOverlayReconfiguration(overlayKey(in: context)) {
+                hostedOverlay.configuration = overlayConfiguration(in: context)
+            }
+            Self.applyRasterization(
+                to: hostedOverlay.layer, rasterizes: rasterizesOverlay, scale: context.environment.displayScale
+            )
+        }
         container.aspectRatio = aspectRatio
-        configureArtwork(view, context: context)
+        if context.coordinator.needsArtworkReconfiguration(artworkKey(in: context)) {
+            configureArtwork(view, context: context)
+        }
         view.isEnabled = context.environment.isEnabled
         source?.nativeArtworkView = view.artworkView
         context.coordinator.focus.update(focus: focus, action: action, view: view)
