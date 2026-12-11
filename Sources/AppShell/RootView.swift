@@ -71,6 +71,9 @@ enum HomeRuntimeScope {
 
 /// Top-level view that renders one screen per `SessionState`.
 public struct RootView: View {
+    private static let resolvedHardwareTier: HardwarePerformanceTier =
+        HardwarePerformanceTier.resolve()
+
     @State private var appState: AppState
     @State private var providerSetupRouter = ManagedProviderSetupRouter()
     @State private var showSyncReceive = false
@@ -770,7 +773,8 @@ public struct RootView: View {
                                         plexIdentityGeneration: appState.plexHomeUsers.plexIdentityGeneration
                                     )
                                 }
-                            )
+                            ),
+                            startupWorkGate: appState.startupBackgroundWorkGate
                         ),
                         isAccountIncludedInActiveProfile: { appState.profileFlow.isAccountIncludedInActiveProfile($0) },
                         onSetAccountIncluded: { appState.profileFlow.setAccount($0, includedInActiveProfile: $1) },
@@ -949,6 +953,7 @@ public struct RootView: View {
                 systemReduceTransparency: systemReduceTransparency
             )
         )
+        .environment(\.plozzHardwareTier, Self.resolvedHardwareTier)
         // So a hairline tuned against an SDR backdrop can compensate for SDR
         // white being mapped brighter once the panel switches to HDR.
         .environment(\.plozzHDRDisplayActive, glassPerformance.budget.contentIsHDR)
@@ -1020,6 +1025,7 @@ public struct RootView: View {
                     appState.profileSettings.transparencyModel.preference.reducesTransparency(
                         systemReduceTransparency: systemReduceTransparency
                     ))
+                .environment(\.plozzHardwareTier, Self.resolvedHardwareTier)
                 .environment(appState.profilesModel)
         }
         .task {
@@ -1033,6 +1039,12 @@ public struct RootView: View {
                 if case .launching = appState.state { appState.bootstrap() }
             }
             ScreenshotSeed.applyIfRequested(to: appState)
+            if !showsMarkerPreview {
+                _ = HomeTabRuntime.preloadHomeIfAuthorized(
+                    appState: appState,
+                    homeViewModelBox: homeViewModelBox
+                )
+            }
             appState.drainWatchOutbox()
             reconcileCrashReporting()
         }
@@ -1153,6 +1165,7 @@ public struct RootView: View {
             appState.profileSettings.transparencyModel.preference.reducesTransparency(
                 systemReduceTransparency: systemReduceTransparency
             ))
+        .environment(\.plozzHardwareTier, Self.resolvedHardwareTier)
         .environment(appState.profilesModel)
     }
     #endif

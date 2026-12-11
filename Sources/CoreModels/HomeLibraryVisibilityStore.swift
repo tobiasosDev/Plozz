@@ -81,7 +81,17 @@ public final class HomeLibraryVisibilityModel {
     }
 
     /// Called only by a real Home refresh or the open arranger, never a timer.
-    public func prepareServerDefaults(accounts: [ResolvedAccount], now: Date = Date()) async {
+    ///
+    /// When `refreshCachedInBackground` is `true` and a persisted server layout
+    /// already matches the active scope, the cached layout is applied immediately
+    /// and the network refresh runs in the background so `HomeAggregator` starts
+    /// without serially waiting on a cold `loadServerLayouts` round-trip.
+    public func prepareServerDefaults(
+        accounts: [ResolvedAccount],
+        now: Date = Date(),
+        refreshCachedInBackground: Bool = false,
+        onBackgroundUpdate: (@MainActor () -> Void)? = nil
+    ) async {
         guard visibility.rowCustomization?.defaults == .matchServer else { return }
         let sources = accounts.sorted { $0.account.id < $1.account.id }
         let scope = ["server-home-v2"] + sources.flatMap {
@@ -116,8 +126,8 @@ public final class HomeLibraryVisibilityModel {
             )
             return
         }
-        visibility.rowCustomization?.resolvedDefaults =
-            cachedServerDefaults?.scope == scope ? cachedServerDefaults?.defaults : nil
+        let cachedMatch = cachedServerDefaults?.scope == scope ? cachedServerDefaults?.defaults : nil
+        visibility.rowCustomization?.resolvedDefaults = cachedMatch
         let request: Task<[String: Result<ServerHomeLayout?, AppError>], Never>
         if serverRequestScope == requestScope, let pending = serverRequest {
             request = pending
@@ -130,9 +140,50 @@ public final class HomeLibraryVisibilityModel {
             serverRequest = request
         }
         let requestID = serverRequestID
+        if refreshCachedInBackground, let cachedMatch {
+            Task(priority: .utility) { @MainActor [weak self] in
+                let results = await request.value
+                guard let self, !Task.isCancelled else { return }
+                let changed = self.finishServerDefaultsRequest(
+                    results: results,
+                    representatives: representatives,
+                    scope: scope,
+                    requestScope: requestScope,
+                    requestID: requestID,
+                    now: now,
+                    previousResolved: cachedMatch
+                )
+                if changed {
+                    onBackgroundUpdate?()
+                }
+            }
+            return
+        }
         let results = await request.value
-        guard !Task.isCancelled, serverRequestID == requestID,
-              visibility.rowCustomization?.defaults == .matchServer else { return }
+        guard !Task.isCancelled else { return }
+        _ = finishServerDefaultsRequest(
+            results: results,
+            representatives: representatives,
+            scope: scope,
+            requestScope: requestScope,
+            requestID: requestID,
+            now: now,
+            previousResolved: cachedMatch
+        )
+    }
+
+    @discardableResult
+    private func finishServerDefaultsRequest(
+        results: [String: Result<ServerHomeLayout?, AppError>],
+        representatives: [ResolvedAccount],
+        scope: [String],
+        requestScope: [String],
+        requestID: UUID,
+        now: Date,
+        previousResolved: HomeResolvedRowDefaults?
+    ) -> Bool {
+        guard serverRequestID == requestID,
+              visibility.rowCustomization?.defaults == .matchServer else { return false }
         serverRequest = nil
         let previous = cachedServerDefaults?.scope == scope ? cachedServerDefaults?.defaults : nil
         var resolved = HomeResolvedRowDefaults(mode: representatives.count > 1 ? .combined : .server)
@@ -152,7 +203,7 @@ public final class HomeLibraryVisibilityModel {
             case .success(nil):
                 resolved.fallbackAccountIDs.insert(source.account.id)
             case let .failure(error):
-                guard error != .cancelled else { return }
+                guard error != .cancelled else { return false }
                 failures[source.account.id] = error
                 let retained = previous?.serverRows.filter { $0.accountID == source.account.id } ?? []
                 resolved.serverRows += retained
@@ -165,7 +216,7 @@ public final class HomeLibraryVisibilityModel {
         }
         if representatives.count == 1, !failures.isEmpty {
             serverMatchFailures = failures
-            return
+            return false
         }
         if resolved.mode == .combined {
             let shared = HomeRowChoice.shared.map(\.id)
@@ -182,6 +233,7 @@ public final class HomeLibraryVisibilityModel {
         acceptServerDefaults(resolved, scope: scope, requestScope: requestScope, now: now)
         serverMatchFailures = failures
         if !failures.isEmpty { lastServerCheck = nil }
+        return resolved != previousResolved
     }
 
     private nonisolated static func loadServerLayouts(

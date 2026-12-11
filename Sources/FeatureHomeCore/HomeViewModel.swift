@@ -425,6 +425,8 @@ public final class HomeViewModel {
     /// client). Defaults to none so existing callers/tests are unaffected. (h2-cw-clamp)
     private let recentlyAppliedRecency: @Sendable () async -> [String: AppliedResumeRecord]
     private let contentPublisher: HomeContentPublishing
+    private let onInitialLiveLoadSettled: @MainActor () -> Void
+    @ObservationIgnored private var didNotifyInitialLiveLoadSettled = false
     /// What belongs on the Continue Watching row and how long a loaded row may be
     /// trusted. Shared with the aggregator so the limit, the staleness cutoff and
     /// the refresh window are one set of rules rather than three.
@@ -526,7 +528,8 @@ public final class HomeViewModel {
         recentlyAppliedRecency: @escaping @Sendable () async -> [String: AppliedResumeRecord] = { [:] },
         mediaItemActionHandler: (any MediaItemActionHandling)? = nil,
         policy: ContinueWatchingPolicy = .default,
-        contentPublisher: @escaping HomeContentPublishing = { _, _ in }
+        contentPublisher: @escaping HomeContentPublishing = { _, _ in },
+        onInitialLiveLoadSettled: @escaping @MainActor () -> Void = {}
     ) {
         self.accounts = accounts
         self.profileNamespace = profileNamespace
@@ -545,6 +548,7 @@ public final class HomeViewModel {
         self.recentlyAppliedRecency = recentlyAppliedRecency
         self.policy = policy
         self.contentPublisher = contentPublisher
+        self.onInitialLiveLoadSettled = onInitialLiveLoadSettled
         self.mediaItemActionHandler = mediaItemActionHandler
         let persisted = layoutStore.load()
         self.skeletonLayout = persisted.isEmpty ? HomeRowKind.defaultSkeletonLayout : persisted
@@ -1041,6 +1045,7 @@ public final class HomeViewModel {
             if diagnosticOutcome == .succeeded { diagnosticOutcome = .failed }
             hasReceivedLiveContent = hadLiveContent
             isShowingCachedSnapshot = false
+            notifyInitialLiveLoadSettledIfNeeded()
             return
         }
         hasReceivedLiveContent = true
@@ -1062,6 +1067,7 @@ public final class HomeViewModel {
         // content is cached — a transient empty aggregate (e.g. server briefly
         // unreachable) must not overwrite a good snapshot with nothing.
         if !content.isEmpty { saveSnapshot(content) }
+        notifyInitialLiveLoadSettledIfNeeded()
         PlozzLog.boot("HomeVM.load DONE vm=\(UInt(bitPattern: ObjectIdentifier(self).hashValue)) empty=\(content.isEmpty) merged=\(content.mergeLibraries) cw=\(content.continueWatching.count) latest=\(content.latest.count) wl=\(content.watchlist.count) libs=\(content.libraries.count) sections=\(content.librarySections.count)")
         guard !Task.isCancelled else { return }
 
@@ -1071,6 +1077,12 @@ public final class HomeViewModel {
         // leak into Top Shelf. `content.latest` is the global Recently Added feed
         // in both merged and unmerged mode, so Top Shelf is identical either way.
         publishCurrentContent()
+    }
+
+    private func notifyInitialLiveLoadSettledIfNeeded() {
+        guard !didNotifyInitialLiveLoadSettled else { return }
+        didNotifyInitialLiveLoadSettled = true
+        onInitialLiveLoadSettled()
     }
 
     private static func performanceMetrics(_ content: Content) -> PerformanceDiagnostics.Metrics {

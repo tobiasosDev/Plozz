@@ -1,8 +1,12 @@
 #if canImport(SwiftUI)
+import AppRuntime
 import CoreUI
 import CoreModels
 import FeatureHomeCore
 import FeatureTonightCore
+import Foundation
+import MetadataKit
+import TopShelfKit
 import TraktService
 
 /// The Home tab's session-scoped handles: things owned **above** the tab so
@@ -41,6 +45,145 @@ struct HomeTabRuntime {
     let screenshotDirector: ScreenshotDirector
     /// "Tonight" state owned above the tab tree, rebuilt per profile scope.
     let tonight: TonightRuntime
+    /// Defers non-critical startup work until Home's initial live rows settle.
+    var startupWorkGate: StartupBackgroundWorkGate = .immediatelyReleased
+
+    /// Shared `HomeViewModel` builder used by both `RootView` (overlapping
+    /// initial Home aggregation with the startup logo animation) and `HomeTab`
+    /// so both resolve the exact same instance from `homeViewModel` for a scope.
+    @MainActor
+    static func resolveHomeViewModel(
+        box: LazyViewState<HomeViewModel>,
+        scopeKey: String,
+        accounts: [ResolvedAccount],
+        profileNamespace: String?,
+        homeVisibility: HomeLibraryVisibilityModel,
+        homeLayoutStore: HomeLayoutStoring,
+        homeContentStore: HomeContentStoring,
+        identitySources: @escaping @Sendable (MediaItem) -> [MediaSourceRef],
+        pendingWatchMutations: @escaping @Sendable () async -> [WatchMutation],
+        appliedWatchRecency: @escaping @Sendable () async -> [String: AppliedResumeRecord],
+        mediaItemActionHandler: (any MediaItemActionHandling)?,
+        startupWorkGate: StartupBackgroundWorkGate,
+        locale: @escaping @MainActor () -> Locale
+    ) -> HomeViewModel {
+        box.value(forKey: scopeKey) {
+            HomeViewModel(
+                accounts: accounts,
+                profileNamespace: profileNamespace,
+                layoutStore: homeLayoutStore,
+                contentStore: homeContentStore,
+                identitySources: identitySources,
+                currentVisibility: { homeVisibility.visibility },
+                prepareVisibility: {
+                    await homeVisibility.prepareServerDefaults(
+                        accounts: accounts,
+                        refreshCachedInBackground: true,
+                        onBackgroundUpdate: { [weak box] in
+                            if let existing = box?.existingValue(forKey: scopeKey) {
+                                Task { @MainActor in
+                                    await existing.load(showLoadingState: false)
+                                }
+                            }
+                        }
+                    )
+                },
+                sectionDiagnostics: homeVisibility.sectionDiagnostics,
+                pendingWatchMutations: pendingWatchMutations,
+                recentlyAppliedRecency: appliedWatchRecency,
+                mediaItemActionHandler: mediaItemActionHandler,
+                contentPublisher: { continueWatching, latest in
+                    await startupWorkGate.waitUntilReleased()
+                    guard !Task.isCancelled else { return }
+                    let resolvedLocale = await MainActor.run { locale() }
+                    let policy = ArtworkPresentationPolicy(
+                        area: .topShelf,
+                        settings: ArtworkSettingsStore(namespace: profileNamespace).load(),
+                        providers: MetadataProviderSettingsStore().load()
+                    )
+                    await TopShelfPublisher.publish(
+                        continueWatching: continueWatching,
+                        latest: latest,
+                        locale: resolvedLocale,
+                        spoilerSettings: SpoilerSettingsStore(namespace: profileNamespace).load(),
+                        showsContentRatings: ContentRatingSettingsStore(namespace: profileNamespace).load(),
+                        resolveMetadata: { item in
+                            guard let accountID = item.sourceAccountID else { return item }
+                            return try await TopShelfItemResolver.resolve(
+                                .init(id: item.id, accountID: accountID), accounts: accounts
+                            )
+                        },
+                        resolveArtwork: { item in
+                            let source = MediaArtworkSource(
+                                item: item, placement: item.kind == .episode ? .seriesPoster : .poster,
+                                policy: policy
+                            )
+                            guard let artwork = await source.resolve(variant: .posterCard, maxAspectRatio: 1)
+                            else { return nil }
+                            return await TopShelfArtworkEncoder.shared.data(for: artwork.image, format: .png)
+                        },
+                        resolveBackdrop: { item in
+                            let subject = item.kind == .episode ? ArtworkRouter.seriesArtworkItem(for: item) : item
+                            let source = MediaArtworkSource(
+                                item: subject, placements: [.detailBackdrop, .poster], policy: policy
+                            )
+                            guard let artwork = await source.resolve(variant: .heroBackdrop) else { return nil }
+                            return await TopShelfArtworkEncoder.shared.data(for: artwork.image, format: .jpeg)
+                        }
+                    )
+                },
+                onInitialLiveLoadSettled: {
+                    startupWorkGate.release()
+                }
+            )
+        }
+    }
+
+    /// Overlaps Home's initial `HomeViewModel` creation and aggregation with the
+    /// startup logo animation once `AppState.bootstrap()` has authorized the
+    /// active profile. Preserves all profile, lock, and onboarding gates by
+    /// doing nothing unless `appState.isActiveProfileAuthorized` is true.
+    @MainActor
+    @discardableResult
+    static func preloadHomeIfAuthorized(
+        appState: AppState,
+        homeViewModelBox: LazyViewState<HomeViewModel>
+    ) -> Task<Void, Never>? {
+        guard appState.isActiveProfileAuthorized else { return nil }
+        let accounts = appState.accountsProviders.homeAccounts
+        let profileID = appState.profilesModel.activeProfileID
+        let namespace = appState.profilesModel.activeNamespace
+        let scopeKey = HomeRuntimeScope.homeScopeKey(
+            profileID: profileID,
+            accounts: accounts.map(\.account),
+            plexIdentityGeneration: appState.plexHomeUsers.plexIdentityGeneration
+        )
+        let visibilityModel = appState.profileSettings.homeLibraryVisibilityModel
+        let languageModel = appState.profileSettings.appLanguageModel
+        let viewModel = resolveHomeViewModel(
+            box: homeViewModelBox,
+            scopeKey: scopeKey,
+            accounts: accounts,
+            profileNamespace: namespace,
+            homeVisibility: visibilityModel,
+            homeLayoutStore: HomeLayoutStore(namespace: namespace),
+            homeContentStore: HomeContentStore(namespace: namespace),
+            identitySources: appState.identityIndex.identitySourcesProvider,
+            pendingWatchMutations: { [weak appState] in
+                await appState?.pendingWatchMutations() ?? []
+            },
+            appliedWatchRecency: { [weak appState] in
+                await appState?.appliedWatchRecency() ?? [:]
+            },
+            mediaItemActionHandler: appState.mediaItemActionHandler,
+            startupWorkGate: appState.startupBackgroundWorkGate,
+            locale: { languageModel.locale ?? .autoupdatingCurrent }
+        )
+        let initialVisibility = visibilityModel.visibility
+        return Task { @MainActor in
+            await viewModel.loadIfNeeded(for: initialVisibility)
+        }
+    }
 }
 
 /// What the "Tonight" destination needs from the app, resolved per profile.

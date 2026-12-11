@@ -17,6 +17,14 @@ public struct DetailEntranceTiming: Equatable, Sendable {
     public var reverse: TimeInterval = 0.28
 
     public init() {}
+
+    /// Snappier entrance copy for legacy Apple TV hardware (`AppleTV5,3` / `AppleTV6,2`).
+    public static let legacy: DetailEntranceTiming = {
+        var timing = DetailEntranceTiming()
+        timing.stagger = 0.05
+        timing.episodeReveal = 0.35
+        return timing
+    }()
 }
 
 enum DetailEntranceMotion {
@@ -816,6 +824,10 @@ public final class TVDetailEntranceSession {
     public private(set) var isClosing = false
     public private(set) var blocksNavigation = true
     public private(set) var primaryActionPressGeneration: UInt = 0
+    /// When `true` (set by caller before entrance starts), navigation unlocks
+    /// as soon as the `.controls` stage is reached while the remaining visual
+    /// stages continue playing.
+    @ObservationIgnored public var allowsEarlyNavigation = false
     public var isBackdropShadingVisible: Bool {
         !usesZoom || foregroundSequenceStarted || stage == .complete
     }
@@ -863,9 +875,22 @@ public final class TVDetailEntranceSession {
     @ObservationIgnored private weak var navigationChrome: NavigationChromeModel?
     @ObservationIgnored private let chromeToken = UUID()
 
-    public init(timing: DetailEntranceTiming = DetailEntranceTiming(), usesZoom: Bool = true) {
+    public init(
+        timing: DetailEntranceTiming = DetailEntranceTiming(),
+        usesZoom: Bool = true,
+        allowsEarlyNavigation: Bool = false
+    ) {
         self.timing = timing
         self.usesZoom = usesZoom
+        self.allowsEarlyNavigation = allowsEarlyNavigation
+    }
+
+    /// Releases the navigation lock without skipping or cancelling the visual
+    /// entrance stage sequence. Idempotent.
+    public func releaseNavigation() {
+        guard !isClosing, blocksNavigation else { return }
+        blocksNavigation = false
+        releaseInput()
     }
 
     public func resolvedDestinationArtwork(_ image: UIImage) {
@@ -1085,8 +1110,7 @@ public final class TVDetailEntranceSession {
 
     private func finishEntranceIfReady() {
         guard stage == .complete, !isClosing, !waitsForPageAppearance || pageIsVisible else { return }
-        blocksNavigation = false
-        releaseInput()
+        releaseNavigation()
     }
 
     private func startForegroundSequence(pause: TimeInterval) {
@@ -1104,6 +1128,9 @@ public final class TVDetailEntranceSession {
                 try await Task.sleep(for: .seconds(timing.stagger))
                 try Task.checkCancellation()
                 stage = .controls
+                if allowsEarlyNavigation {
+                    releaseNavigation()
+                }
                 try await Task.sleep(for: .seconds(timing.reveal))
                 try Task.checkCancellation()
                 if revealsEpisodesLast {

@@ -43,7 +43,25 @@ enum NativePosterArtworkBitmap {
     nonisolated private static let compositionCounter = OSAllocatedUnfairLock(initialState: (total: 0, main: 0))
     static var compositionCounts: (total: Int, main: Int) { compositionCounter.withLock { $0 } }
     #endif
-    struct IndicatorKey: Equatable {
+    struct IndicatorKey: Equatable, Sendable {
+        struct Inputs: Equatable, Sendable {
+            let indicators: NativePosterIndicators
+            let metrics: PlozzMetrics
+            let watchIndicator: WatchStatusIndicator
+            let watchIndicatorColor: WatchIndicatorColor
+            let episodeCountStyle: EpisodeCountBadgeStyle
+            let showsEpisodeCount: Bool
+            let showsProgressBars: Bool
+            let seerConnected: Bool
+            let locale: Locale
+            let layoutDirection: LayoutDirection
+            let colorScheme: ColorScheme
+            let contrast: ColorSchemeContrast
+            let dynamicTypeSize: DynamicTypeSize
+            let legibilityWeight: LegibilityWeight?
+            let layer: NativePosterIndicatorLayer
+        }
+
         let inputs: NativePosterIndicators
         let metrics: PlozzMetrics
         let palette: ThemePalette
@@ -60,6 +78,26 @@ enum NativePosterArtworkBitmap {
         let dynamicTypeSize: DynamicTypeSize
         let legibilityWeight: LegibilityWeight?
         let layer: NativePosterIndicatorLayer
+
+        var renderInputs: Inputs {
+            Inputs(
+                indicators: inputs,
+                metrics: metrics,
+                watchIndicator: watchIndicator,
+                watchIndicatorColor: watchIndicatorColor,
+                episodeCountStyle: episodeCountStyle,
+                showsEpisodeCount: showsEpisodeCount,
+                showsProgressBars: showsProgressBars,
+                seerConnected: seerConnected,
+                locale: locale,
+                layoutDirection: layoutDirection,
+                colorScheme: colorScheme,
+                contrast: contrast,
+                dynamicTypeSize: dynamicTypeSize,
+                legibilityWeight: legibilityWeight,
+                layer: layer
+            )
+        }
 
         private enum RenderedInputs: Equatable {
             case complete(NativePosterIndicators)
@@ -179,6 +217,7 @@ enum NativePosterArtworkBitmap {
 
     private static var indicatorCache: [IndicatorEntry] = []
     private(set) static var indicatorBytes = 0
+    private(set) static var indicatorPurges = 0
     static let indicatorByteLimit = ArtworkMemoryBudget.current.indicatorBytes
     static let indicatorCountLimit = ArtworkMemoryBudget.current.compositeCount
     static var indicatorCount: Int { indicatorCache.count }
@@ -188,47 +227,772 @@ enum NativePosterArtworkBitmap {
         MainActor.assumeIsolated {
             indicatorCache.removeAll()
             indicatorBytes = 0
+            indicatorPurges &+= 1
             placeholders.removeAll()
             placeholderBytes = 0
         }
     }
 
+    private static func cachedIndicatorImage(key: IndicatorKey, size: CGSize, scale: CGFloat) -> UIImage? {
+        guard let index = indicatorCache.firstIndex(where: { $0.key == key && $0.size == size && $0.scale == scale }) else {
+            return nil
+        }
+        let entry = indicatorCache.remove(at: index)
+        indicatorCache.append(entry)
+        return entry.image
+    }
+
+    private static func storeIndicatorImage(_ image: UIImage, key: IndicatorKey, size: CGSize, scale: CGFloat) {
+        if let existingIndex = indicatorCache.firstIndex(where: { $0.key == key && $0.size == size && $0.scale == scale }) {
+            indicatorBytes -= indicatorCache.remove(at: existingIndex).cost
+        }
+        guard let pixels = image.cgImage else { return }
+        let (cost, overflow) = pixels.bytesPerRow.multipliedReportingOverflow(by: pixels.height)
+        guard !overflow, cost <= indicatorByteLimit else { return }
+        _ = indicatorMemoryWarning
+        while !indicatorCache.isEmpty
+            && (indicatorBytes + cost > indicatorByteLimit || indicatorCache.count >= indicatorCountLimit) {
+            indicatorBytes -= indicatorCache.removeFirst().cost
+        }
+        indicatorCache.append(IndicatorEntry(key: key, size: size, scale: scale, image: image, cost: cost))
+        indicatorBytes += cost
+    }
+
     static func indicatorImage(key: IndicatorKey, size: CGSize, scale: CGFloat, environment: EnvironmentValues) -> UIImage? {
-        if let index = indicatorCache.firstIndex(where: { $0.key == key && $0.size == size && $0.scale == scale }) {
-            let entry = indicatorCache.remove(at: index)
-            indicatorCache.append(entry)
-            return entry.image
+        if let cached = cachedIndicatorImage(key: key, size: size, scale: scale) {
+            return cached
         }
-        let renderer = ImageRenderer(content: key.inputs
-            .frame(width: size.width, height: size.height)
-            .environment(\.nativePosterIndicatorLayer, key.layer)
-            .environment(\.self, environment)
-            .plozzChromeFocused(false))
-        renderer.scale = scale
-        // Cache concrete pixels, never a deferred RenderBox image or a view
-        // graph retaining the caller's full environment.
-        var rendered: UIImage?
-        renderer.render(rasterizationScale: scale) { _, draw in
-            rendered = image(
-                source: nil, size: size, scale: scale, backgroundColor: .clear,
-                clipsToArtwork: false, drawOverlay: draw
-            )
+        guard size.width.isFinite, size.height.isFinite, scale.isFinite,
+              size.width > 0, size.height > 0, scale > 0 else {
+            PlozzLog.app.error("Unable to render native poster indicators with invalid dimensions")
+            return nil
         }
-        guard let rendered, let pixels = rendered.cgImage else {
+        let rendered = renderIndicator(key.renderInputs, size: size, scale: scale, palette: key.palette)
+        guard rendered.cgImage != nil else {
             PlozzLog.app.error("Unable to render native poster indicators")
             return nil
         }
-        let (cost, overflow) = pixels.bytesPerRow.multipliedReportingOverflow(by: pixels.height)
-        if !overflow, cost <= indicatorByteLimit {
-            _ = indicatorMemoryWarning
-            while !indicatorCache.isEmpty
-                && (indicatorBytes + cost > indicatorByteLimit || indicatorCache.count >= indicatorCountLimit) {
-                indicatorBytes -= indicatorCache.removeFirst().cost
+        storeIndicatorImage(rendered, key: key, size: size, scale: scale)
+        return rendered
+    }
+
+    /// Renders poster indicators on the shared off-main composition queue and
+    /// populates the same bounded indicator cache used by ``indicatorImage(key:size:scale:environment:)``.
+    static func indicatorImageOffMain(
+        key: IndicatorKey,
+        size: CGSize,
+        scale: CGFloat
+    ) async -> UIImage? {
+        if let cached = cachedIndicatorImage(key: key, size: size, scale: scale) {
+            return cached
+        }
+        guard size.width.isFinite, size.height.isFinite, scale.isFinite,
+              size.width > 0, size.height > 0, scale > 0 else {
+            PlozzLog.app.error("Unable to render native poster indicators with invalid dimensions")
+            return nil
+        }
+        _ = indicatorMemoryWarning
+        let purgesBefore = indicatorPurges
+        let inputs = key.renderInputs
+        let palette = key.palette
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let rendered: UIImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                composeQueue.addOperation {
+                    guard !cancelled.withLock({ $0 }) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let image = autoreleasepool {
+                        renderIndicator(inputs, size: size, scale: scale, palette: palette)
+                    }
+                    continuation.resume(returning: cancelled.withLock { $0 } ? nil : image)
+                }
             }
-            indicatorCache.append(IndicatorEntry(key: key, size: size, scale: scale, image: rendered, cost: cost))
-            indicatorBytes += cost
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+        guard !Task.isCancelled, let rendered, rendered.cgImage != nil else { return nil }
+        if indicatorPurges == purgesBefore {
+            storeIndicatorImage(rendered, key: key, size: size, scale: scale)
         }
         return rendered
+    }
+
+    /// Pure CoreGraphics indicator renderer — safe off the main thread, zero
+    /// SwiftUI `ImageRenderer` view-graph construction or `@MainActor` stalls.
+    nonisolated static func renderIndicator(
+        _ inputs: IndicatorKey.Inputs,
+        size: CGSize,
+        scale: CGFloat,
+        palette: ThemePalette
+    ) -> UIImage {
+        _ = palette
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.preferredRange = .standard
+        format.opaque = false
+        let isRTL = inputs.layoutDirection == .rightToLeft
+        return UIGraphicsImageRenderer(size: size, format: format).image { rendererContext in
+            let cg = rendererContext.cgContext
+            if size.width > 0, size.height > 0, scale > 0 {
+                cg.scaleBy(
+                    x: ceil(size.width * scale) / (size.width * scale),
+                    y: ceil(size.height * scale) / (size.height * scale)
+                )
+            }
+            switch inputs.indicators {
+            case .playback(let bitmapInputs):
+                drawPlaybackIndicators(
+                    bitmapInputs,
+                    inputs: inputs,
+                    size: size,
+                    isRTL: isRTL,
+                    in: cg
+                )
+            case let .episode(isWatched, hasProgress, isVisible, style, badgeSize, flagSize):
+                guard isVisible else { return }
+                switch style {
+                case .watched:
+                    if isWatched {
+                        let inset = max(12, MediaWatchIndicatorStyle.floatingInset(for: badgeSize))
+                        drawWatchedBadge(
+                            size: badgeSize,
+                            inset: inset,
+                            canvasSize: size,
+                            isRTL: isRTL,
+                            color: inputs.watchIndicatorColor,
+                            in: cg
+                        )
+                    }
+                case .unwatched:
+                    if !isWatched && !hasProgress {
+                        drawUnwatchedCornerFlag(
+                            size: flagSize,
+                            canvasSize: size,
+                            isRTL: isRTL,
+                            color: inputs.watchIndicatorColor,
+                            in: cg
+                        )
+                    }
+                case .hidden:
+                    break
+                }
+            }
+        }
+    }
+
+    nonisolated private static func drawPlaybackIndicators(
+        _ bitmapInputs: MediaCardPlaybackIndicators.BitmapInputs,
+        inputs: IndicatorKey.Inputs,
+        size: CGSize,
+        isRTL: Bool,
+        in cg: CGContext
+    ) {
+        let status = MediaPlaybackIndicatorPresentation.status(
+            for: bitmapInputs.playback,
+            hidesStatus: bitmapInputs.hidesStatus,
+            indicator: inputs.watchIndicator,
+            showsEpisodeCount: inputs.showsEpisodeCount,
+            seerConnected: inputs.seerConnected
+        )
+        let showsProgressBar = inputs.showsProgressBars
+            && MediaPlaybackIndicatorPresentation.showsProgress(for: bitmapInputs.playback)
+        let hasTopChrome: Bool
+        if bitmapInputs.rendersStatus, case .library = status {
+            hasTopChrome = true
+        } else {
+            hasTopChrome = false
+        }
+        let hasBottomChrome = bitmapInputs.rendersBottom
+            && ((bitmapInputs.progressBarEnabled && showsProgressBar) || bitmapInputs.downloadState != nil)
+
+        // 1. Scrim
+        if inputs.layer != .foreground, bitmapInputs.rendersScrim, hasTopChrome || hasBottomChrome {
+            let stops = MediaArtworkChromeScrim.gradientStops(top: hasTopChrome, bottom: hasBottomChrome)
+            if let gradient = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: stops.map { UIColor($0.color).cgColor } as CFArray,
+                locations: stops.map(\.location)
+            ) {
+                cg.saveGState()
+                cg.drawLinearGradient(
+                    gradient,
+                    start: CGPoint(x: size.width / 2, y: 0),
+                    end: CGPoint(x: size.width / 2, y: size.height),
+                    options: []
+                )
+                cg.restoreGState()
+            }
+        }
+
+        // 2. Top-trailing status indicator
+        if bitmapInputs.rendersStatus, let status {
+            let badgeSize = inputs.metrics.watchedBadgeSize
+            let floatingInset = max(
+                bitmapInputs.badgeInset,
+                MediaWatchIndicatorStyle.floatingInset(for: badgeSize)
+            )
+            switch status {
+            case .library(let mark):
+                if inputs.layer != .background {
+                    drawLibraryMark(
+                        mark,
+                        size: badgeSize,
+                        inset: floatingInset,
+                        canvasSize: size,
+                        isRTL: isRTL,
+                        in: cg
+                    )
+                }
+            case .episodeCount(let count):
+                let cornerRadius = bitmapInputs.artworkCornerRadius ?? inputs.metrics.posterArtworkCornerRadius
+                drawEpisodeCountBadge(
+                    count: count,
+                    style: inputs.episodeCountStyle,
+                    badgeSize: badgeSize,
+                    cornerRadius: cornerRadius,
+                    floatingInset: floatingInset,
+                    canvasSize: size,
+                    isRTL: isRTL,
+                    locale: inputs.locale,
+                    legibilityWeight: inputs.legibilityWeight,
+                    layer: inputs.layer,
+                    in: cg
+                )
+            case .watched:
+                if inputs.layer != .background {
+                    drawWatchedBadge(
+                        size: badgeSize,
+                        inset: floatingInset,
+                        canvasSize: size,
+                        isRTL: isRTL,
+                        color: inputs.watchIndicatorColor,
+                        in: cg
+                    )
+                }
+            case .unwatched:
+                drawUnwatchedCornerFlag(
+                    size: inputs.metrics.unwatchedFlagSize,
+                    canvasSize: size,
+                    isRTL: isRTL,
+                    color: inputs.watchIndicatorColor,
+                    in: cg
+                )
+            }
+        }
+
+        // 3. Bottom progress bar
+        if inputs.layer != .foreground,
+           bitmapInputs.rendersBottom,
+           bitmapInputs.progressBarEnabled,
+           showsProgressBar,
+           let percentage = bitmapInputs.playback.playedPercentage {
+            let progressHeight = bitmapInputs.progressHeight
+            let leadingInset = bitmapInputs.progressHorizontalInset
+            let downloadBadgeSize = inputs.metrics.resumeChipAccessorySize
+            let trailingInset = bitmapInputs.downloadState != nil
+                ? (leadingInset * 2 + downloadBadgeSize)
+                : leadingInset
+            let bottomInset = bitmapInputs.progressBottomInset
+            let barWidth = max(0, size.width - leadingInset - trailingInset)
+            if progressHeight > 0, barWidth > 0 {
+                let barRect = CGRect(
+                    x: isRTL ? trailingInset : leadingInset,
+                    y: size.height - bottomInset - progressHeight,
+                    width: barWidth,
+                    height: progressHeight
+                )
+                let radius = progressHeight / 2
+                let trackPath = UIBezierPath(roundedRect: barRect, cornerRadius: radius)
+                cg.saveGState()
+                cg.setFillColor(UIColor(PlozzMediaChrome.track(isFocused: false)).cgColor)
+                cg.addPath(trackPath.cgPath)
+                cg.fillPath()
+                cg.restoreGState()
+
+                let fillWidth = min(barWidth, max(progressHeight, barWidth * CGFloat(percentage)))
+                let fillRect = CGRect(
+                    x: isRTL ? barRect.maxX - fillWidth : barRect.minX,
+                    y: barRect.minY,
+                    width: fillWidth,
+                    height: progressHeight
+                )
+                let fillPath = UIBezierPath(roundedRect: fillRect, cornerRadius: radius)
+                cg.saveGState()
+                cg.setShadow(
+                    offset: .zero,
+                    blur: progressHeight * 0.25,
+                    color: UIColor.black.withAlphaComponent(0.35).cgColor
+                )
+                cg.setFillColor(UIColor(PlozzMediaChrome.foreground(isFocused: false)).cgColor)
+                cg.addPath(fillPath.cgPath)
+                cg.fillPath()
+                cg.restoreGState()
+            }
+        }
+
+        // 4. Bottom-trailing download badge
+        if inputs.layer != .foreground,
+           bitmapInputs.rendersBottom,
+           let downloadState = bitmapInputs.downloadState {
+            let badgeSize = inputs.metrics.resumeChipAccessorySize
+            let trailingInset = bitmapInputs.progressHorizontalInset
+            let bottomInset = max(
+                0,
+                bitmapInputs.progressBottomInset - (badgeSize - bitmapInputs.progressHeight) / 2
+            )
+            let rect = CGRect(
+                x: isRTL ? trailingInset : size.width - trailingInset - badgeSize,
+                y: size.height - bottomInset - badgeSize,
+                width: badgeSize,
+                height: badgeSize
+            )
+            drawDownloadBadge(state: downloadState, in: rect, cg: cg)
+        }
+    }
+
+    nonisolated private static func drawWatchedBadge(
+        size badgeSize: CGFloat,
+        inset: CGFloat,
+        canvasSize: CGSize,
+        isRTL: Bool,
+        color: WatchIndicatorColor,
+        in cg: CGContext
+    ) {
+        let scale = badgeSize / PlozzTheme.Metrics.watchedBadgeSize
+        let rect = CGRect(
+            x: isRTL ? inset : canvasSize.width - inset - badgeSize,
+            y: inset,
+            width: badgeSize,
+            height: badgeSize
+        )
+        let circlePath = UIBezierPath(ovalIn: rect)
+        cg.saveGState()
+        cg.setShadow(
+            offset: CGSize(width: 0, height: scale),
+            blur: 3 * scale,
+            color: UIColor.black.withAlphaComponent(0.2).cgColor
+        )
+        cg.setFillColor(UIColor(MediaWatchIndicatorStyle.fill(color)).cgColor)
+        cg.addPath(circlePath.cgPath)
+        cg.fillPath()
+        cg.restoreGState()
+
+        cg.saveGState()
+        cg.setStrokeColor(UIColor(MediaWatchIndicatorStyle.edge).cgColor)
+        cg.setLineWidth(scale)
+        cg.addPath(circlePath.cgPath)
+        cg.strokePath()
+        cg.restoreGState()
+
+        let config = UIImage.SymbolConfiguration(pointSize: badgeSize * 0.53, weight: .bold)
+        if let symbol = UIImage(systemName: "checkmark", withConfiguration: config)?
+            .withTintColor(UIColor(MediaWatchIndicatorStyle.foreground(color)), renderingMode: .alwaysOriginal) {
+            let drawRect = CGRect(
+                x: rect.midX - symbol.size.width / 2,
+                y: rect.midY - symbol.size.height / 2,
+                width: symbol.size.width,
+                height: symbol.size.height
+            )
+            symbol.draw(in: drawRect)
+        }
+    }
+
+    nonisolated private static func drawUnwatchedCornerFlag(
+        size flagSize: CGFloat,
+        canvasSize: CGSize,
+        isRTL: Bool,
+        color: WatchIndicatorColor,
+        in cg: CGContext
+    ) {
+        let scale = flagSize / PlozzTheme.Metrics.unwatchedFlagSize
+        let rect = CGRect(
+            x: isRTL ? 0 : canvasSize.width - flagSize,
+            y: 0,
+            width: flagSize,
+            height: flagSize
+        )
+        let triangle = CGMutablePath()
+        triangle.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        triangle.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        triangle.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        triangle.closeSubpath()
+
+        cg.saveGState()
+        cg.setShadow(
+            offset: .zero,
+            blur: 8 * scale,
+            color: UIColor.black.withAlphaComponent(0.28).cgColor
+        )
+        cg.setFillColor(UIColor(MediaWatchIndicatorStyle.fill(color)).cgColor)
+        cg.addPath(triangle)
+        cg.fillPath()
+        cg.restoreGState()
+
+        cg.saveGState()
+        cg.setStrokeColor(UIColor.black.withAlphaComponent(0.3).cgColor)
+        cg.setLineWidth(scale)
+        cg.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        cg.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        cg.strokePath()
+        cg.restoreGState()
+    }
+
+    nonisolated private static func drawEpisodeCountBadge(
+        count: Int,
+        style: EpisodeCountBadgeStyle,
+        badgeSize: CGFloat,
+        cornerRadius: CGFloat,
+        floatingInset: CGFloat,
+        canvasSize: CGSize,
+        isRTL: Bool,
+        locale: Locale,
+        legibilityWeight: LegibilityWeight?,
+        layer: NativePosterIndicatorLayer,
+        in cg: CGContext
+    ) {
+        let scale = badgeSize / PlozzTheme.Metrics.watchedBadgeSize
+        let digits = count.formatted(.number.grouping(.never).locale(locale))
+        let fontWeight: UIFont.Weight = legibilityWeight == .bold ? .heavy : .bold
+        let baseFontSize = 24 * scale
+        let baseFont = UIFont.monospacedDigitSystemFont(ofSize: baseFontSize, weight: fontWeight)
+
+        switch style {
+        case .floating:
+            guard layer != .background else { return }
+            let baseAttrs: [NSAttributedString.Key: Any] = [
+                .font: baseFont,
+                .foregroundColor: UIColor(MediaWatchIndicatorStyle.countForeground)
+            ]
+            let measured = (digits as NSString).size(withAttributes: baseAttrs)
+            let pillWidth = max(badgeSize, ceil(measured.width) + 24 * scale)
+            let pillHeight = max(badgeSize, ceil(measured.height))
+            let rect = CGRect(
+                x: isRTL ? floatingInset : canvasSize.width - floatingInset - pillWidth,
+                y: floatingInset,
+                width: pillWidth,
+                height: pillHeight
+            )
+            let pillPath = UIBezierPath(roundedRect: rect, cornerRadius: 11 * scale)
+            cg.saveGState()
+            cg.setShadow(
+                offset: CGSize(width: 0, height: scale),
+                blur: 3 * scale,
+                color: UIColor.black.withAlphaComponent(0.2).cgColor
+            )
+            cg.setFillColor(UIColor(MediaWatchIndicatorStyle.countFill).cgColor)
+            cg.addPath(pillPath.cgPath)
+            cg.fillPath()
+            cg.restoreGState()
+
+            cg.saveGState()
+            cg.setStrokeColor(UIColor(MediaWatchIndicatorStyle.countEdge).cgColor)
+            cg.setLineWidth(scale)
+            cg.addPath(pillPath.cgPath)
+            cg.strokePath()
+            cg.restoreGState()
+
+            let textRect = CGRect(
+                x: rect.midX - measured.width / 2,
+                y: rect.midY - measured.height / 2,
+                width: measured.width,
+                height: measured.height
+            )
+            (digits as NSString).draw(in: textRect, withAttributes: baseAttrs)
+
+        case .attached:
+            let height = 52 * scale
+            let width = max(48, 24 + CGFloat(String(count).count) * 16) * scale
+            let radius = max(0, min(cornerRadius, min(width, height / 2)))
+            let rect = CGRect(
+                x: isRTL ? 0 : canvasSize.width - width,
+                y: 0,
+                width: width,
+                height: height
+            )
+            if layer != .foreground {
+                let platePath = CGMutablePath()
+                if isRTL {
+                    // Rounded bottom-trailing (bottom-right) in RTL
+                    platePath.move(to: CGPoint(x: rect.minX, y: rect.minY))
+                    platePath.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+                    platePath.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - radius))
+                    platePath.addArc(
+                        center: CGPoint(x: rect.maxX - radius, y: rect.maxY - radius),
+                        radius: radius,
+                        startAngle: 0,
+                        endAngle: .pi / 2,
+                        clockwise: false
+                    )
+                    platePath.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+                    platePath.closeSubpath()
+                } else {
+                    // Rounded bottom-leading (bottom-left) in LTR
+                    platePath.move(to: CGPoint(x: rect.minX, y: rect.minY))
+                    platePath.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+                    platePath.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+                    platePath.addLine(to: CGPoint(x: rect.minX + radius, y: rect.maxY))
+                    platePath.addArc(
+                        center: CGPoint(x: rect.minX + radius, y: rect.maxY - radius),
+                        radius: radius,
+                        startAngle: .pi / 2,
+                        endAngle: .pi,
+                        clockwise: false
+                    )
+                    platePath.closeSubpath()
+                }
+
+                cg.saveGState()
+                cg.setShadow(
+                    offset: .zero,
+                    blur: 8 * scale,
+                    color: UIColor.black.withAlphaComponent(0.28).cgColor
+                )
+                cg.setFillColor(UIColor(MediaWatchIndicatorStyle.countFill).cgColor)
+                cg.addPath(platePath)
+                cg.fillPath()
+                cg.restoreGState()
+
+                let edgePath = CGMutablePath()
+                if isRTL {
+                    edgePath.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+                    edgePath.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - radius))
+                    edgePath.addArc(
+                        center: CGPoint(x: rect.maxX - radius, y: rect.maxY - radius),
+                        radius: radius,
+                        startAngle: 0,
+                        endAngle: .pi / 2,
+                        clockwise: false
+                    )
+                    edgePath.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+                } else {
+                    edgePath.move(to: CGPoint(x: rect.minX, y: rect.minY))
+                    edgePath.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - radius))
+                    edgePath.addArc(
+                        center: CGPoint(x: rect.minX + radius, y: rect.maxY - radius),
+                        radius: radius,
+                        startAngle: .pi,
+                        endAngle: .pi / 2,
+                        clockwise: true
+                    )
+                    edgePath.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+                }
+                cg.saveGState()
+                cg.setStrokeColor(UIColor(MediaWatchIndicatorStyle.countEdge).cgColor)
+                cg.setLineWidth(scale)
+                cg.addPath(edgePath)
+                cg.strokePath()
+                cg.restoreGState()
+            }
+
+            if layer != .background {
+                let maxTextWidth = max(1, width - 24 * scale)
+                let baseWidth = (digits as NSString).size(withAttributes: [.font: baseFont]).width
+                let font: UIFont
+                if baseWidth > maxTextWidth {
+                    let fittedSize = max(baseFontSize * 0.5, baseFontSize * (maxTextWidth / baseWidth))
+                    font = UIFont.monospacedDigitSystemFont(ofSize: fittedSize, weight: fontWeight)
+                } else {
+                    font = baseFont
+                }
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: UIColor(MediaWatchIndicatorStyle.countForeground)
+                ]
+                let measured = (digits as NSString).size(withAttributes: attrs)
+                let textRect = CGRect(
+                    x: rect.midX - measured.width / 2,
+                    y: rect.midY - measured.height / 2,
+                    width: measured.width,
+                    height: measured.height
+                )
+                (digits as NSString).draw(in: textRect, withAttributes: attrs)
+            }
+        }
+    }
+
+    nonisolated private static func drawLibraryMark(
+        _ mark: MediaLibraryMark,
+        size badgeSize: CGFloat,
+        inset: CGFloat,
+        canvasSize: CGSize,
+        isRTL: Bool,
+        in cg: CGContext
+    ) {
+        _ = cg
+        let rect = CGRect(
+            x: isRTL ? inset : canvasSize.width - inset - badgeSize,
+            y: inset,
+            width: badgeSize,
+            height: badgeSize
+        )
+        let secondaryColor = UIColor(white: 0.5, alpha: 0.7)
+        let fontConfig = UIImage.SymbolConfiguration(pointSize: badgeSize, weight: .semibold)
+        if mark == .requested,
+           let disc = UIImage(systemName: "circle.fill", withConfiguration: fontConfig)?
+            .withTintColor(secondaryColor, renderingMode: .alwaysOriginal) {
+            drawTightAspectFit(disc, in: rect)
+        }
+        let paletteConfig = fontConfig.applying(
+            UIImage.SymbolConfiguration(paletteColors: [.white, secondaryColor])
+        )
+        if let symbol = UIImage(systemName: mark.systemImage, withConfiguration: paletteConfig) {
+            drawTightAspectFit(symbol, in: rect)
+        }
+    }
+
+    nonisolated private static func drawDownloadBadge(
+        state: MediaDownloadBadgeState,
+        in rect: CGRect,
+        cg: CGContext
+    ) {
+        let size = rect.width
+        cg.saveGState()
+        cg.setShadow(
+            offset: CGSize(width: 0, height: 1),
+            blur: 4,
+            color: UIColor.black.withAlphaComponent(0.45).cgColor
+        )
+        switch state {
+        case .completed:
+            let config = UIImage.SymbolConfiguration(pointSize: size, weight: .regular)
+            if let symbol = UIImage(systemName: MediaDownloadBadge.completedSystemImage, withConfiguration: config)?
+                .withTintColor(UIColor.white.withAlphaComponent(0.85), renderingMode: .alwaysOriginal) {
+                drawAspectFit(symbol, in: rect)
+            }
+        case .failed:
+            let config = UIImage.SymbolConfiguration(pointSize: size, weight: .regular)
+            if let symbol = UIImage(systemName: "exclamationmark.circle.fill", withConfiguration: config)?
+                .withTintColor(.systemOrange, renderingMode: .alwaysOriginal) {
+                drawAspectFit(symbol, in: rect)
+            }
+        case .inProgress(let fraction):
+            if let fraction {
+                drawDownloadRing(fraction: fraction, dimmed: false, in: rect, cg: cg)
+            } else {
+                drawDownloadRing(fraction: 0.25, dimmed: false, in: rect, cg: cg)
+            }
+        case .paused(let fraction):
+            if let fraction {
+                drawDownloadRing(fraction: fraction, dimmed: true, in: rect, cg: cg)
+            } else {
+                let config = UIImage.SymbolConfiguration(pointSize: size, weight: .regular)
+                if let symbol = UIImage(systemName: "pause.circle.fill", withConfiguration: config)?
+                    .withTintColor(UIColor.white.withAlphaComponent(0.6), renderingMode: .alwaysOriginal) {
+                    drawAspectFit(symbol, in: rect)
+                }
+            }
+        }
+        cg.restoreGState()
+    }
+
+    nonisolated private static func drawDownloadRing(
+        fraction: Double,
+        dimmed: Bool,
+        in rect: CGRect,
+        cg: CGContext
+    ) {
+        let diameter = rect.width * 0.86
+        let lineWidth = max(rect.width * 0.18, 2)
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = max(0.5, (diameter - lineWidth) / 2)
+
+        cg.setStrokeColor(UIColor.white.withAlphaComponent(0.28).cgColor)
+        cg.setLineWidth(lineWidth)
+        cg.addArc(center: center, radius: radius, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+        cg.strokePath()
+
+        let clamped = max(0.02, min(1.0, fraction))
+        let startAngle = -CGFloat.pi / 2
+        let endAngle = startAngle + CGFloat.pi * 2 * CGFloat(clamped)
+        cg.setStrokeColor(UIColor.white.withAlphaComponent(dimmed ? 0.5 : 1.0).cgColor)
+        cg.setLineWidth(lineWidth)
+        cg.setLineCap(.round)
+        cg.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle, clockwise: false)
+        cg.strokePath()
+    }
+
+    /// Draws an SF Symbol trimmed to its tight visible alpha bounds and scaled
+    /// to aspect-fit `rect`, matching SwiftUI's `Image(systemName:).resizable().scaledToFit()`.
+    nonisolated private static func drawTightAspectFit(_ image: UIImage, in rect: CGRect) {
+        let pixelSize = CGSize(
+            width: ceil(image.size.width * max(image.scale, 2)),
+            height: ceil(image.size.height * max(image.scale, 2))
+        )
+        let width = Int(pixelSize.width)
+        let height = Int(pixelSize.height)
+        guard width > 0, height > 0 else {
+            drawAspectFit(image, in: rect)
+            return
+        }
+        let rasterScale = max(image.scale, 2)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = rasterScale
+        format.opaque = false
+        let materialized = UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
+        }
+        guard let cgImage = materialized.cgImage else {
+            drawAspectFit(image, in: rect)
+            return
+        }
+        let cgW = cgImage.width
+        let cgH = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: cgW * cgH * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels, width: cgW, height: cgH,
+            bitsPerComponent: 8, bytesPerRow: cgW * 4, space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            drawAspectFit(image, in: rect)
+            return
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgW, height: cgH))
+        var minX = cgW
+        var minY = cgH
+        var maxX = -1
+        var maxY = -1
+        for y in 0..<cgH {
+            let row = y * cgW * 4
+            for x in 0..<cgW where pixels[row + x * 4 + 3] > 8 {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+            }
+        }
+        guard maxX >= minX, maxY >= minY,
+              let cropped = cgImage.cropping(to: CGRect(
+                  x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1
+              )) else {
+            drawAspectFit(image, in: rect)
+            return
+        }
+        let trimmed = UIImage(cgImage: cropped, scale: rasterScale, orientation: .up)
+        drawAspectFit(trimmed, in: rect)
+    }
+
+    nonisolated private static func drawAspectFit(_ image: UIImage, in rect: CGRect) {
+        let insets = image.alignmentRectInsets
+        let contentWidth = max(0, image.size.width - insets.left - insets.right)
+        let contentHeight = max(0, image.size.height - insets.top - insets.bottom)
+        let effectiveWidth = contentWidth > 0 ? contentWidth : image.size.width
+        let effectiveHeight = contentHeight > 0 ? contentHeight : image.size.height
+        guard effectiveWidth > 0, effectiveHeight > 0 else { return }
+        let ratio = min(rect.width / effectiveWidth, rect.height / effectiveHeight)
+        let alignedWidth = effectiveWidth * ratio
+        let alignedHeight = effectiveHeight * ratio
+        let alignedOriginX = rect.midX - alignedWidth / 2
+        let alignedOriginY = rect.midY - alignedHeight / 2
+        let drawRect = CGRect(
+            x: alignedOriginX - (contentWidth > 0 ? insets.left * ratio : 0),
+            y: alignedOriginY - (contentHeight > 0 ? insets.top * ratio : 0),
+            width: image.size.width * ratio,
+            height: image.size.height * ratio
+        )
+        image.draw(in: drawRect)
     }
 
     static func image(
