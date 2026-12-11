@@ -41,6 +41,7 @@ struct NavigationRailFocusHost<Content: View>: UIViewControllerRepresentable {
             target.copyHostedPresentation(from: source)
             target.isEnabled = isEnabled
             target.plozzReducePanelGlass = source.plozzReducePanelGlass
+            target.plozzHardwareTier = source.plozzHardwareTier
             target.plozzHDRDisplayActive = source.plozzHDRDisplayActive
             target.themeMusicController = source.themeMusicController
             target.themeMusicSettings = source.themeMusicSettings

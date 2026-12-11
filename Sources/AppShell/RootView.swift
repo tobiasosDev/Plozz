@@ -71,6 +71,8 @@ enum HomeRuntimeScope {
 
 /// Top-level view that renders one screen per `SessionState`.
 public struct RootView: View {
+    private static let hardwareTier = HardwarePerformanceTier.resolve()
+
     @State private var appState: AppState
     @State private var providerSetupRouter = ManagedProviderSetupRouter()
     @State private var showSyncReceive = false
@@ -82,6 +84,7 @@ public struct RootView: View {
     @State private var rootPresentation = RootPresentationCoordinator()
     @State private var startupNotesPrepared = false
     @State private var startupLogoIntroCompleted = false
+    @State private var startupHomePreloadTask: Task<Void, Never>?
     @State private var deferredStartupURL: URL?
     @State private var presentedSetupOffer: SyncPairingRendezvous?
     /// Home's view model, owned here because this is the highest view whose
@@ -770,7 +773,8 @@ public struct RootView: View {
                                         plexIdentityGeneration: appState.plexHomeUsers.plexIdentityGeneration
                                     )
                                 }
-                            )
+                            ),
+                            startupWorkGate: appState.startupBackgroundWorkGate
                         ),
                         isAccountIncludedInActiveProfile: { appState.profileFlow.isAccountIncludedInActiveProfile($0) },
                         onSetAccountIncluded: { appState.profileFlow.setAccount($0, includedInActiveProfile: $1) },
@@ -949,6 +953,7 @@ public struct RootView: View {
                 systemReduceTransparency: systemReduceTransparency
             )
         )
+        .environment(\.plozzHardwareTier, Self.hardwareTier)
         // So a hairline tuned against an SDR backdrop can compensate for SDR
         // white being mapped brighter once the panel switches to HDR.
         .environment(\.plozzHDRDisplayActive, glassPerformance.budget.contentIsHDR)
@@ -1020,6 +1025,7 @@ public struct RootView: View {
                     appState.profileSettings.transparencyModel.preference.reducesTransparency(
                         systemReduceTransparency: systemReduceTransparency
                     ))
+                .environment(\.plozzHardwareTier, Self.hardwareTier)
                 .environment(appState.profilesModel)
         }
         .task {
@@ -1033,6 +1039,13 @@ public struct RootView: View {
                 if case .launching = appState.state { appState.bootstrap() }
             }
             ScreenshotSeed.applyIfRequested(to: appState)
+            if !showsMarkerPreview {
+                startupHomePreloadTask?.cancel()
+                startupHomePreloadTask = HomeTabRuntime.preloadHomeIfAuthorized(
+                    appState: appState,
+                    homeViewModelBox: homeViewModelBox
+                )
+            }
             appState.drainWatchOutbox()
             reconcileCrashReporting()
         }
@@ -1040,9 +1053,16 @@ public struct RootView: View {
             reconcileCrashReporting()
         }
         .onChange(of: appState.isActiveProfileAuthorized) { _, authorized in
-            if authorized { appState.retryWatchOutboxIfAllowed() }
+            if authorized {
+                appState.retryWatchOutboxIfAllowed()
+            } else {
+                startupHomePreloadTask?.cancel()
+                startupHomePreloadTask = nil
+            }
         }
         .onChange(of: appState.profilesModel.activeProfileID) { _, _ in
+            startupHomePreloadTask?.cancel()
+            startupHomePreloadTask = nil
             appState.retryWatchOutboxIfAllowed()
         }
         .onReceive(NotificationCenter.default.publisher(for: MainThreadStallProbe.contextDidChange)) { _ in
@@ -1153,6 +1173,7 @@ public struct RootView: View {
             appState.profileSettings.transparencyModel.preference.reducesTransparency(
                 systemReduceTransparency: systemReduceTransparency
             ))
+        .environment(\.plozzHardwareTier, Self.hardwareTier)
         .environment(appState.profilesModel)
     }
     #endif

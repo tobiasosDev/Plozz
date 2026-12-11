@@ -792,6 +792,12 @@ public final class AppState {
         defersScanning: { PlaybackInstrumentation.count(.viewModel) > 0 }
     )
 
+    /// Coordinates non-critical post-launch background work until Home's
+    /// initial live rows settle (or a bounded fallback timer expires).
+    @ObservationIgnored public let startupBackgroundWorkGate: StartupBackgroundWorkGate
+    @ObservationIgnored private var isBootstrapping = false
+    @ObservationIgnored private nonisolated(unsafe) var deferredBootstrapTasks: [Task<Void, Never>] = []
+
     /// App-lifetime main-thread responsiveness probe (dev-only; nil unless
     /// `PLZXMEM=1`). Held so it lives as long as the app state.
     @ObservationIgnored
@@ -1086,8 +1092,10 @@ public final class AppState {
         malService: MALService? = nil,
         lastfmService: LastFmService? = nil,
         runtimeFeatureFlags: RuntimeFeatureFlags = .buildDefault,
-        appAdmissionStore: any AppAdmissionStoring = AppAdmissionStore()
+        appAdmissionStore: any AppAdmissionStoring = AppAdmissionStore(),
+        startupBackgroundWorkGate: StartupBackgroundWorkGate? = nil
     ) {
+        self.startupBackgroundWorkGate = startupBackgroundWorkGate ?? StartupBackgroundWorkGate()
         self.appAdmission = AppAdmissionModel(store: appAdmissionStore)
         let resolvedAccountStore = accountStore ?? Self.makeDefaultAccountStore()
         let resolvedDurableLocalStateStore: DurableLocalStateStore?
@@ -1363,7 +1371,11 @@ public final class AppState {
             self?.universalWatchlistProfileID = nil
             self?.universalWatchlistRetryScheduler = nil
             self?.universalWatchlistShouldResumeAuthentication = true
-            Task { await self?.prepareUniversalWatchlist() }
+            // During launch bootstrap, `prepareMediaAliasLedger()` owns the
+            // single initial `prepareUniversalWatchlist()` call.
+            if self?.isBootstrapping != true {
+                Task { await self?.prepareUniversalWatchlist() }
+            }
         }
         accountsProviders.onActiveAccountsChanged = { [weak self] resolved, accounts in
             self?.plexHomeUsers.activeAccountsDidChange()
@@ -1522,10 +1534,21 @@ public final class AppState {
         } catch {
             PlozzLog.auth.error("Credential recovery failed; incomplete shares remain hidden")
         }
+        isBootstrapping = true
         accountsProviders.reloadAccounts()
+        isBootstrapping = false
+        deferredBootstrapTasks.forEach { $0.cancel() }
+        deferredBootstrapTasks.removeAll()
+        startupBackgroundWorkGate.armFallbackTimerIfNeeded()
         // Self-heal any stale server names (older accounts stored the placeholder
-        // provider name instead of the server's real name). Shared with iOS.
-        accountsProviders.refreshServerNames()
+        // provider name instead of the server's real name). Deferred until Home's
+        // initial live rows settle (or the fallback timer fires).
+        deferredBootstrapTasks.append(Task(priority: .utility) { @MainActor [weak self] in
+            guard let self else { return }
+            await self.startupBackgroundWorkGate.waitUntilReleased()
+            guard !Task.isCancelled else { return }
+            self.accountsProviders.refreshServerNames()
+        })
         PlozzLog.boot("bootstrap accountsProviders.accounts=\(accountsProviders.accounts.count) activeIDs=\(accountsProviders.activeAccountIDs.count)")
         // Only a trusted automatic sign-in skips the normal profile/PIN gates.
         // A remembered selection alone sets the picker's focus, not permission.
@@ -1545,17 +1568,16 @@ public final class AppState {
         }
 
         // One-time migration of any legacy per-profile Seerr connection into the
-        // shared household slot, then an initial reachability probe. Runs on the
-        // main actor (inherited); safe because migration no-ops once the household
-        // slot is set. The result's `promotedUserID` is intentionally not applied:
-        // the legacy per-profile `userId` was off-by-default and never set by the
-        // connect UI, so it's always nil in practice; per-profile acting users are
-        // established via the (upcoming) Settings mapping, not migration.
+        // shared household slot, then a deferred reachability probe after Home's
+        // initial live rows settle (or the fallback timer expires).
         let seerNamespaces: [String?] = [nil] + profilesModel.profiles.map { $0.id }
-        Task { [seerService] in
+        deferredBootstrapTasks.append(Task(priority: .utility) { @MainActor [weak self, seerService] in
             await seerService.migrateLegacyConnectionIfNeeded(namespaces: seerNamespaces)
+            guard let self else { return }
+            await self.startupBackgroundWorkGate.waitUntilReleased()
+            guard !Task.isCancelled else { return }
             await seerService.refreshStatus()
-        }
+        })
 
         // Bring up CloudKit config auto-sync (no-op unless the Sync & Setup flag is
         // on) and start observing local config changes to publish them.

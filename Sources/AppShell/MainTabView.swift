@@ -306,9 +306,12 @@ struct MainTabView: View {
             Color.clear
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
-                .onChange(of: TopShelfSettingsModel.shared.settings, initial: true) { _, settings in
+                .onChange(of: TopShelfSettingsModel.shared.settings, initial: true) { oldSettings, settings in
                     TopShelfPublisher.settingsDidChange(settings)
                     guard settings.isEnabled else { return }
+                    // Defer initial Top Shelf publication until Home's live rows
+                    // settle; explicit Settings toggles still republish immediately.
+                    if oldSettings == settings, !runtime.startupWorkGate.isReleased { return }
                     runtime.homeViewModel.existingValue(forKey: runtime.scopeKey)?.publishCurrentContent()
                 }
         }
@@ -2064,6 +2067,8 @@ struct MainTabView: View {
         .environment(heroSettingsModel)
         .environment(shareScanStatusModel)
         .task(id: accounts.map(\.account.id)) {
+            await homeRuntime.startupWorkGate.waitUntilReleased()
+            guard !Task.isCancelled else { return }
             onWarmIdentityIndex()
         }
         .task(id: musicProbeKey) {
@@ -2075,11 +2080,12 @@ struct MainTabView: View {
         }
         .task(id: musicProbeKey, priority: .utility) {
             guard scenePhase == .active else { return }
-            // Everything network-bound runs at LOW priority and out of the
-            // critical launch window so the Home page (movies/TV) — the first
-            // thing the user sees — always wins the launch network/CPU. The
-            // synchronous seed above already shows the tab; the probe only
-            // refreshes its presence, so it can afford to yield.
+            // Everything network-bound runs at LOW priority and after Home's
+            // initial live rows settle (or the startup fallback expires) so the
+            // Home page always wins the launch network/CPU. The synchronous seed
+            // above already shows the tab; the probe only refreshes its presence.
+            await homeRuntime.startupWorkGate.waitUntilReleased()
+            guard !Task.isCancelled, scenePhase == .active else { return }
             await musicAvailability.probe(accounts: accounts, visibility: homeVisibility.visibility)
             guard showsMusicDestination else { return }
             // Defer the heavy multi-account landing prefetch until after Home has

@@ -275,58 +275,32 @@ struct HomeTab: View {
     }
 
     private var sharedHomeViewModel: HomeViewModel {
-        runtime.homeViewModel.value(forKey: runtime.scopeKey) {
-            HomeViewModel(
-                accounts: accounts,
-                profileNamespace: libraryPreferencesNamespace,
-                layoutStore: homeLayoutStore,
-                contentStore: homeContentStore,
-                identitySources: identitySources,
-                currentVisibility: { homeVisibility.visibility },
-                prepareVisibility: { await homeVisibility.prepareServerDefaults(accounts: accounts) },
-                sectionDiagnostics: homeVisibility.sectionDiagnostics,
-                pendingWatchMutations: pendingWatchMutations,
-                recentlyAppliedRecency: appliedWatchRecency,
-                mediaItemActionHandler: mediaItemActionHandler,
-                contentPublisher: { continueWatching, latest in
-                    let policy = ArtworkPresentationPolicy(
-                        area: .topShelf,
-                        settings: ArtworkSettingsStore(namespace: libraryPreferencesNamespace).load(),
-                        providers: MetadataProviderSettingsStore().load()
-                    )
-                    await TopShelfPublisher.publish(
-                        continueWatching: continueWatching,
-                        latest: latest,
-                        locale: locale,
-                        spoilerSettings: SpoilerSettingsStore(namespace: libraryPreferencesNamespace).load(),
-                        showsContentRatings: ContentRatingSettingsStore(namespace: libraryPreferencesNamespace).load(),
-                        resolveMetadata: { item in
-                            guard let accountID = item.sourceAccountID else { return item }
-                            return try await TopShelfItemResolver.resolve(
-                                .init(id: item.id, accountID: accountID), accounts: accounts
-                            )
-                        },
-                        resolveArtwork: { item in
-                            let source = MediaArtworkSource(
-                                item: item, placement: item.kind == .episode ? .seriesPoster : .poster,
-                                policy: policy
-                            )
-                            guard let artwork = await source.resolve(variant: .posterCard, maxAspectRatio: 1)
-                            else { return nil }
-                            return await TopShelfArtworkEncoder.shared.data(for: artwork.image, format: .png)
-                        },
-                        resolveBackdrop: { item in
-                            let subject = item.kind == .episode ? ArtworkRouter.seriesArtworkItem(for: item) : item
-                            let source = MediaArtworkSource(
-                                item: subject, placements: [.detailBackdrop, .poster], policy: policy
-                            )
-                            guard let artwork = await source.resolve(variant: .heroBackdrop) else { return nil }
-                            return await TopShelfArtworkEncoder.shared.data(for: artwork.image, format: .jpeg)
-                        }
-                    )
+        let currentLocale = locale
+        let authorized = isProfileAuthorized
+        let activeProfiles = profilesModel
+        let expectedProfileID = activeProfiles?.activeProfileID
+        return HomeTabRuntime.resolveHomeViewModel(
+            box: runtime.homeViewModel,
+            scopeKey: runtime.scopeKey,
+            accounts: accounts,
+            profileNamespace: libraryPreferencesNamespace,
+            homeVisibility: homeVisibility,
+            homeLayoutStore: homeLayoutStore,
+            homeContentStore: homeContentStore,
+            identitySources: identitySources,
+            pendingWatchMutations: pendingWatchMutations,
+            appliedWatchRecency: appliedWatchRecency,
+            mediaItemActionHandler: mediaItemActionHandler,
+            startupWorkGate: runtime.startupWorkGate,
+            canPublishTopShelf: {
+                guard authorized() else { return false }
+                if let activeProfiles {
+                    return activeProfiles.activeProfileID == expectedProfileID
                 }
-            )
-        }
+                return true
+            },
+            locale: { currentLocale }
+        )
     }
 
     private var homeRoot: some View {
